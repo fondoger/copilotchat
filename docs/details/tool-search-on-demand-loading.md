@@ -2,7 +2,7 @@
 
 工具按需加载涉及三个环节：搜索工具目录、向模型提供完整 schema、执行业务函数。搜索可以由客户端或 API 服务端完成；业务函数仍由客户端或其连接的 MCP 服务执行。
 
-本文先说明协议，再对照 Claude Code、Codex 的源码快照，最后记录本网关的转换规则与实测范围。
+工具定义什么时候加载，决定了它占用多少上下文；工具定义放在哪里，决定了后续请求能复用多少前缀缓存。本文先说明这两个协议设计，再对照 Claude Code、Codex 的源码快照，最后记录本网关的转换规则与实测范围。
 
 ## 一、协议与请求流程
 
@@ -24,6 +24,24 @@
 客户端搜索需要将搜索调用返回客户端处理，再发起下一次 API 请求。服务端搜索可以在一次请求内完成搜索、加载定义和生成业务调用。
 
 “客户端搜索”描述的是目录搜索的位置。目录中的工具可以连接远程 MCP 服务。
+
+### 为什么要在历史中追加工具
+
+先看**客户端在会话开始时是否已经知道这个工具**：
+
+- **已知工具，延迟加载 schema。** 例如客户端一开始就知道有 `search_docs`，可以在顶层 `tools` 里提前登记它并设置 `defer_loading:true`，等模型搜索命中时再加载参数 schema。使用客户端搜索时，也可以先把目录留在客户端，命中后再按协议补交定义。
+- **会话中途才发现的工具。** 例如客户端起初不知道有 `Skill`，第 101 条消息时才拿到它的定义，并希望模型立即可用。这时把完整定义追加到历史，可以让工具从这个位置开始生效，同时保留原来的顶层工具表。
+
+前缀缓存复用的是从请求开头到某个缓存断点之间完全相同的内容。假设 `Skill` 属于第二种情况，且前 100 条消息已经缓存：
+
+| 做法 | 对旧前缀的影响 |
+| --- | --- |
+| 把顶层 `tools` 从 `[Read, Bash]` 改为 `[Read, Bash, Skill]` | 工具表虽然只在数组末尾追加了一项，变化仍发生在对话历史之前。包含前 100 条消息的旧前缀无法匹配。 |
+| 保持顶层 `tools` 不变，在第 101 条消息的位置加入 `Skill` | 前 100 条消息所在的前缀保持不变，已有的缓存断点仍可命中。`Skill` 从加入的位置起可用。 |
+
+[Anthropic 前缀缓存](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#what-invalidates-the-cache)按 `tools → system → messages` 匹配。支持 `inline-tools-2026-09-15` beta 的模型可以在 `messages` 中追加一条 `role:"system"` 的消息，用 `tool_addition` 携带工具定义。Anthropic [明确把保留前缀列为这一设计的目的](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#mid-conversation-tool-changes)。有一个例外：顶层工具表没有任何非延迟工具时，第一次内联添加工具会造成一次完整的缓存未命中。
+
+[OpenAI Responses 前缀缓存](https://developers.openai.com/api/docs/guides/prompt-caching#which-settings-affect-the-cached-prefix)也受顶层工具表的名称、描述、schema 和顺序影响。应用中途主动新增工具时，可把 `additional_tools` 放在 `input` 的指定位置，续传时保留该位置。已登记的延迟工具走 `tool_search`；命中的定义通过 `tool_search_output` 加载。`additional_tools` 项本身不支持显式缓存断点 `prompt_cache_breakpoint`。实际命中还取决于缓存是否有效、是否有可匹配的断点。
 
 ### OpenAI Responses
 
@@ -50,6 +68,31 @@
 ```
 
 省略 `execution` 时默认为 `server`。服务端搜索需要客户端提前提交可搜索的 deferred 工具目录；客户端搜索可以在命中后补交定义。
+
+事先知道要提供哪些工具时，在顶层 `tools` 的工具定义上设置 `defer_loading:true`。例如，提前登记 `search_docs`：
+
+```json
+{
+  "tools": [
+    {"type": "tool_search"},
+    {
+      "type": "function",
+      "name": "search_docs",
+      "description": "搜索项目文档",
+      "defer_loading": true,
+      "parameters": {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+        "additionalProperties": false
+      },
+      "strict": true
+    }
+  ]
+}
+```
+
+对这种独立函数，模型起初能看到名称和描述；搜索命中后才会加载参数 schema，工具才可调用。若把函数放进 namespace，模型起初看到的是 namespace 的名称和描述。详见 [OpenAI Tool Search](https://developers.openai.com/api/docs/guides/tools-tool-search)。
 
 Responses 的历史中有两种提供工具定义的方式：
 
