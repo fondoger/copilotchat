@@ -689,22 +689,29 @@ export function initializeApp() {
     const section = ensureSection('tools', 'Tool definitions', 'tool-definition-panel');
     const entries = list(value);
     if (entries.length === section.entries?.length &&
-        entries.every((tool, i) => tool.name === section.entries[i].name && tool.definition === section.entries[i].definition)) return;
+        entries.every((tool, i) => tool.name === section.entries[i].name && tool.definition === section.entries[i].definition && tool.deferred === section.entries[i].deferred)) return;
     const selected = section.entries?.[section.selected];
-    const totals = new Map();
-    for (const { name } of entries) totals.set(name, (totals.get(name) || 0) + 1);
+    const totals = new Map(), deferredNames = new Set();
+    for (const { name, deferred } of entries) {
+      totals.set(name, (totals.get(name) || 0) + 1);
+      if (deferred) deferredNames.add(name);
+    }
     const total = totals.size;
-    setText(section.preview, `${count(total)} ${total === 1 ? 'tool' : 'tools'}${entries.length > total ? ` · ${count(entries.length)} definitions` : ''}`);
+    const preview = [`${count(total)} ${total === 1 ? 'tool' : 'tools'}`];
+    if (deferredNames.size) preview.push(`${count(deferredNames.size)} deferred`);
+    if (entries.length > total) preview.push(`${count(entries.length)} definitions`);
+    setText(section.preview, preview.join(' · '));
     if (!section.tools) {
-      section.tools = el('ul', 'tool-names'); section.tools.setAttribute('aria-label', 'Enabled tools');
+      section.tools = el('ul', 'tool-names'); section.tools.setAttribute('aria-label', 'Tool definitions');
       section.root.insertBefore(section.tools, section.body);
     }
     const versions = new Map();
     section.entries = entries;
-    section.buttons = entries.map(({ name }, i) => {
+    section.buttons = entries.map(({ name, deferred }, i) => {
       const version = (versions.get(name) || 0) + 1;
       versions.set(name, version);
       const button = el('button', 'tool-name', totals.get(name) > 1 ? `${name} · ${count(version)}` : name);
+      if (deferred) button.append(' ', el('span', 'tool-deferred', 'Deferred'));
       button.type = 'button';
       button.addEventListener('click', () => selectTool(section, section.selected === i ? -1 : i));
       return button;

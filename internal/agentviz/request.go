@@ -67,7 +67,7 @@ type parsedRequest struct {
 	explicitBranch                                      bool
 	scheduled, compacted                                bool
 	atoms                                               []atom
-	system, tools                                       json.RawMessage
+	system, tools, discoveredTools                      json.RawMessage
 	environment                                         []json.RawMessage
 }
 
@@ -246,8 +246,17 @@ func parseRequest(body []byte, h http.Header, protocol string) (*parsedRequest, 
 		if s, ok := envelope["input"].(string); ok {
 			p.atoms = contentAtoms("user", s)
 		}
+		var discovered []any
 		for _, value := range arr(envelope["input"]) {
-			p.atoms = append(p.atoms, responseItemAtoms(obj(value))...)
+			item := obj(value)
+			// Codex replays the schemas returned by tool search in its input history.
+			if item["type"] == "tool_search_output" && (item["status"] == nil || item["status"] == "completed") {
+				discovered = append(discovered, arr(item["tools"])...)
+			}
+			p.atoms = append(p.atoms, responseItemAtoms(item)...)
+		}
+		if len(discovered) != 0 {
+			p.discoveredTools = raw(displayValue(discovered))
 		}
 	} else {
 		var systems []any

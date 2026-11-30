@@ -2,6 +2,7 @@ package agentviz
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"strings"
 )
@@ -72,49 +73,58 @@ func (t ToolCall) MarshalJSON() ([]byte, error) {
 type toolDefinition struct {
 	Name       string `json:"name"`
 	Definition string `json:"definition"`
+	Deferred   bool   `json:"deferred,omitempty"`
 }
 
-func toolDefinitions(data json.RawMessage, prefix string) []toolDefinition {
-	var tools []json.RawMessage
-	if json.Unmarshal(data, &tools) != nil {
-		return nil
-	}
+func toolDefinitions(declared, discovered json.RawMessage) []toolDefinition {
 	var result []toolDefinition
-	for _, rawTool := range tools {
-		var tool struct {
-			Name     string          `json:"name"`
-			Type     string          `json:"type"`
-			Tools    json.RawMessage `json:"tools"`
-			Function struct {
-				Name string `json:"name"`
-			} `json:"function"`
+	// A namespace can reappear with more tools after each search. Deduplicate
+	// individual schemas so its unchanged members don't look like new versions.
+	type key struct{ name, definition string }
+	seen := map[key]int{}
+	var add func(json.RawMessage, string, bool)
+	add = func(data json.RawMessage, prefix string, deferred bool) {
+		var tools []json.RawMessage
+		if json.Unmarshal(data, &tools) != nil {
+			return
 		}
-		if json.Unmarshal(rawTool, &tool) != nil || len(rawTool) == 0 || rawTool[0] != '{' {
-			continue
-		}
-		if tool.Type == "namespace" && len(tool.Tools) > 0 && tool.Tools[0] == '[' {
-			name := tool.Name
-			if name == "" {
-				name = "namespace"
+		for _, rawTool := range tools {
+			var tool struct {
+				Name         string          `json:"name"`
+				Type         string          `json:"type"`
+				Tools        json.RawMessage `json:"tools"`
+				DeferLoading json.RawMessage `json:"defer_loading"`
+				Function     struct {
+					Name string `json:"name"`
+				} `json:"function"`
 			}
-			result = append(result, toolDefinitions(tool.Tools, prefix+name+".")...)
-			continue
-		}
-		name := tool.Name
-		if name == "" {
-			name = tool.Function.Name
-		}
-		if name == "" {
-			name = tool.Type
-		}
-		if name == "" {
-			name = "Unnamed tool"
-		}
-		var definition bytes.Buffer
-		if json.Indent(&definition, rawTool, "", "  ") == nil {
-			result = append(result, toolDefinition{Name: prefix + name, Definition: definition.String()})
+			if json.Unmarshal(rawTool, &tool) != nil || len(rawTool) == 0 || rawTool[0] != '{' {
+				continue
+			}
+			isDeferred := deferred || bytes.Equal(tool.DeferLoading, []byte("true"))
+			if tool.Type == "namespace" && len(tool.Tools) > 0 && tool.Tools[0] == '[' {
+				name := tool.Name
+				if name == "" {
+					name = "namespace"
+				}
+				add(tool.Tools, prefix+name+".", isDeferred)
+				continue
+			}
+			name := prefix + cmp.Or(tool.Name, tool.Function.Name, tool.Type, "Unnamed tool")
+			k := key{name, string(rawTool)}
+			if i, ok := seen[k]; ok {
+				result[i].Deferred = result[i].Deferred || isDeferred
+				continue
+			}
+			var definition bytes.Buffer
+			if json.Indent(&definition, rawTool, "", "  ") == nil {
+				seen[k] = len(result)
+				result = append(result, toolDefinition{Name: name, Definition: definition.String(), Deferred: isDeferred})
+			}
 		}
 	}
+	add(declared, "", false)
+	add(discovered, "", true)
 	return result
 }
 
@@ -131,5 +141,5 @@ func (d TurnDetail) MarshalJSON() ([]byte, error) {
 		Instruction any              `json:"instruction"`
 		Reply       any              `json:"reply"`
 		Injections  []any            `json:"injections"`
-	}{alias: alias(d), System: displayJSON(d.System), Tools: toolDefinitions(d.Tools, ""), Instruction: displayJSON(d.Instruction), Reply: displayJSON(d.Reply), Injections: injections})
+	}{alias: alias(d), System: displayJSON(d.System), Tools: toolDefinitions(d.Tools, d.discoveredTools), Instruction: displayJSON(d.Instruction), Reply: displayJSON(d.Reply), Injections: injections})
 }

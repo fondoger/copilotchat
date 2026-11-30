@@ -36,6 +36,7 @@ type turn struct {
 	session                           *session
 	identity                          string
 	system, tools, instruction, reply *blob
+	discoveredTools                   *blob
 	models                            []Model
 	calls                             []ToolCall
 	requests                          []RequestSummary
@@ -288,6 +289,9 @@ func (s *Store) Begin(profile, protocol string, h http.Header, body []byte, now 
 		s.bytes += 512
 		chosen.lastStart = last.StartedAt
 	}
+	if len(parsed.discoveredTools) != 0 {
+		last.discoveredTools = s.mergeTools(last.discoveredTools, parsed.discoveredTools)
+	}
 	for _, value := range parsed.environment {
 		b := s.intern(value)
 		if !slices.Contains(last.environment, b) {
@@ -370,6 +374,9 @@ func (s *Store) Detail(id string, now time.Time) (TurnDetail, bool) {
 	}
 	if t.tools != nil {
 		d.Tools = t.tools.data
+	}
+	if t.discoveredTools != nil {
+		d.discoveredTools = t.discoveredTools.data
 	}
 	if t.instruction != nil {
 		d.Instruction = t.instruction.data
@@ -462,6 +469,7 @@ func (s *Store) collect() {
 			markNode(t.head)
 			markBlob(t.system)
 			markBlob(t.tools)
+			markBlob(t.discoveredTools)
 			markBlob(t.instruction)
 			markBlob(t.reply)
 			for _, b := range t.injections {

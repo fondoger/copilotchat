@@ -87,6 +87,8 @@ type TurnDetail struct {
 	Calls       []ToolCall        `json:"calls"`
 	Requests    []RequestSummary  `json:"requests"`
 	Injections  []json.RawMessage `json:"injections"`
+
+	discoveredTools json.RawMessage
 }
 
 type SessionSummary struct {
