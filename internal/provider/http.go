@@ -17,13 +17,18 @@ func NewHTTPClient() *http.Client {
 	// Large-context inference can take minutes to send headers. Short API
 	// operations retain their own context deadlines.
 	transport.ResponseHeaderTimeout = 5 * time.Minute
-	return &http.Client{Transport: govisual.WrapTransport(transport,
-		govisual.WithTransportBodyLogging(true),
-		govisual.WithTransportMaxBodyBytes(1<<20),
-	), CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+	return &http.Client{Transport: TraceHTTPTransport(transport), CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 		// Never forward a credential-bearing request to a redirect destination.
 		return http.ErrUseLastResponse
 	}}
+}
+
+// TraceHTTPTransport captures bounded wire details when Gateway inspection is active.
+func TraceHTTPTransport(transport http.RoundTripper) http.RoundTripper {
+	return govisual.WrapTransport(transport,
+		govisual.WithTransportBodyLogging(true),
+		govisual.WithTransportMaxBodyBytes(1<<20),
+	)
 }
 
 // ReadJSON reads a bounded JSON response and closes its body.

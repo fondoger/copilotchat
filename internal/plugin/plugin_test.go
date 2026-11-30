@@ -2,9 +2,11 @@ package plugin
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -12,16 +14,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/doganarif/govisual/v2/store"
+	"github.com/fondoger/copilotchat/internal/localproxy"
 	"github.com/fondoger/copilotchat/internal/provider"
 )
 
 // The same wire-contract check can exercise a separately maintained plugin
 // that advertises a regional catalog and the Responses protocol. All HTTP is fake.
 var contractPlugin = flag.String("contract-plugin", "../../examples/catalog-provider", "plugin directory for the regional catalog fixture")
-
-type transportFunc func(*http.Request) (*http.Response, error)
-
-func (f transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 type fixtureCredential struct{}
 
@@ -176,6 +176,62 @@ func TestPluginCanModifyGatewayHeaders(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Errorf("made %d upstream calls; want 1", calls)
+	}
+}
+
+func TestGatewayInspectionRecordsPluginUpstream(t *testing.T) {
+	p, err := Load("../../examples/catalog-provider")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newClient(p, provider.AccountInfo{ID: "account"}, fixtureCredential{})
+	t.Cleanup(c.Revoke)
+	c.catalogURL = "https://models.example.org/models"
+	const upstream = "https://models.example.org/v1/messages?beta=true"
+	const body = `{"model":"sample","messages":[{"role":"user","content":"hello"}]}`
+	const failure = `{"error":{"message":"unsupported feature"}}`
+	c.http.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+		defer r.Body.Close()
+		wire, err := io.ReadAll(r.Body)
+		if err != nil || string(wire) != body || r.URL.String() != upstream || r.Header.Get("Authorization") != "Bearer fixture" {
+			t.Fatal("wire request did not reach the plugin transport intact")
+		}
+		return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(failure)), Request: r,
+			Header: http.Header{"Content-Type": {"application/json"}, "Request-Id": {"upstream-request"}}}, nil
+	})
+	s := localproxy.New("inspection-test-key")
+	t.Cleanup(s.Close)
+	s.Update(map[string]localproxy.Target{"p": {Client: c}}, map[string]localproxy.Profile{
+		"test": {ID: "test", Models: []localproxy.Model{{ProviderID: "p", ID: "sample", Model: provider.Model{ID: "sample", Endpoint: "/v1/messages"}}}},
+	})
+	s.SetInspection(true)
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/test/v1/messages?beta=true", strings.NewReader(body))
+	r.Host, r.RemoteAddr = "127.0.0.1:39321", "127.0.0.1:12345"
+	r.Header.Set("X-Api-Key", "inspection-test-key")
+	r.Header.Set("Anthropic-Beta", "example-feature")
+	s.ServeHTTP(w, r)
+	if w.Code != http.StatusBadRequest || w.Body.String() != failure {
+		t.Fatalf("unexpected Gateway response: %d %q", w.Code, w.Body.String())
+	}
+
+	w = httptest.NewRecorder()
+	r = httptest.NewRequest(http.MethodGet, "/__viz/api/requests", nil)
+	r.Host, r.RemoteAddr = "127.0.0.1:39321", "127.0.0.1:12345"
+	s.ServeHTTP(w, r)
+	var logs []store.RequestLog
+	if err := json.Unmarshal(w.Body.Bytes(), &logs); w.Code != http.StatusOK || err != nil ||
+		len(logs) != 1 || logs[0].PerformanceMetrics == nil || len(logs[0].PerformanceMetrics.HTTPCalls) != 1 {
+		t.Fatalf("missing upstream call on the incoming trace: %d %s", w.Code, w.Body.String())
+	}
+	call := logs[0].PerformanceMetrics.HTTPCalls[0]
+	if call.Method != http.MethodPost || call.URL != upstream || call.Status != http.StatusBadRequest ||
+		call.RequestHeaders.Get("Anthropic-Beta") != "example-feature" || call.ResponseHeaders.Get("Request-Id") != "upstream-request" ||
+		call.RequestBody == nil || *call.RequestBody != body || call.ResponseBody == nil || *call.ResponseBody != failure {
+		t.Fatal("upstream trace did not record the wire request and response")
+	}
+	if call.RequestHeaders.Get("Authorization") != "" || strings.Contains(w.Body.String(), "Bearer fixture") {
+		t.Fatal("plugin credential reached diagnostic capture")
 	}
 }
 

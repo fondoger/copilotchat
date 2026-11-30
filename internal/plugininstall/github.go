@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -54,23 +55,17 @@ func parseRepository(source string) (repository, error) {
 	return repository{host, strings.ToLower(slug)}, nil
 }
 
-// An install never obtains a token. Public requests have no Authorization
-// header. Private requests use only constructed, host-relative JSON/blob API
-// routes; no archive redirect, download_url, or server-supplied URL goes to gh.
+// Public requests have no Authorization header. Private requests use only
+// constructed, host-relative JSON/blob API routes.
 type repoSession struct {
 	m             *Manager
 	r             repository
 	authenticated bool
+	credential    ghCredential
+	triedAccounts bool
+	accounts      []string
 }
 
-func (s *repoSession) login(ctx context.Context) error {
-	_, err := s.m.gh(ctx, 64<<10, "auth", "status", "--active", "--hostname", s.r.host)
-	if err != nil {
-		return fmt.Errorf("a gh login for %s is required: %w", s.r.host, err)
-	}
-	s.authenticated = true
-	return nil
-}
 func (s *repoSession) api(ctx context.Context, route, accept string, limit int64) ([]byte, error) {
 	if !s.authenticated && s.r.host == "github.com" {
 		b, status, err := s.m.anonymous(ctx, "https://api.github.com/"+route, accept, limit)
@@ -78,14 +73,64 @@ func (s *repoSession) api(ctx context.Context, route, accept string, limit int64
 			return b, err
 		}
 	}
-	if !s.authenticated {
-		if err := s.login(ctx); err != nil {
-			return nil, err
-		}
+	s.authenticated = true
+	args := []string{"api", "--hostname", s.r.host, "-H", "Accept: " + accept, route}
+	b, err := s.m.gh(ctx, limit, s.credential, args...)
+	if err == nil || !ghAccountFailure(err) {
+		return b, err
 	}
-	return s.m.gh(ctx, limit, "api", "--hostname", s.r.host, "-H", "Accept: "+accept, route)
+	if !s.triedAccounts {
+		s.triedAccounts = true
+		// Exclude the active account and emit only logins, never token data.
+		list, listErr := s.m.gh(ctx, 64<<10, ghCredential{}, "auth", "status", "--hostname", s.r.host,
+			"--json", "hosts", "--jq", `.hosts | map_values(map(select(.active == false and .state == "success") | .login))`)
+		var hosts map[string][]string
+		if listErr == nil {
+			listErr = json.Unmarshal(list, &hosts)
+		}
+		if listErr != nil {
+			return nil, fmt.Errorf("GitHub access on %s failed: %w; could not list other gh accounts: %w", s.r.host, err, listErr)
+		}
+		s.accounts = hosts[s.r.host]
+	}
+	for len(s.accounts) != 0 {
+		login := s.accounts[0]
+		s.accounts = s.accounts[1:]
+		token, tokenErr := s.m.gh(ctx, 8<<10, ghCredential{}, "auth", "token", "--hostname", s.r.host, "--user="+login)
+		if tokenErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			err = errors.Join(err, fmt.Errorf("could not read another stored gh credential: %w", tokenErr))
+			continue
+		}
+		value := strings.TrimSpace(string(token))
+		if value == "" || strings.ContainsAny(value, "\x00\r\n") {
+			return nil, errors.New("GitHub CLI returned an invalid stored credential")
+		}
+		s.credential = ghCredential{host: s.r.host, token: value}
+		b, retryErr := s.m.gh(ctx, limit, s.credential, args...)
+		if retryErr == nil || !ghAccountFailure(retryErr) {
+			return b, retryErr
+		}
+		err = retryErr
+	}
+	return nil, fmt.Errorf("GitHub access on %s failed: %w. Check the repository and ref, and sign in with an account that can read it", s.r.host, err)
 }
 func authStatus(n int) bool { return n == 401 || n == 403 || n == 404 || n == 429 }
+
+type ghHTTPError int
+
+func (e ghHTTPError) Error() string { return fmt.Sprintf("GitHub CLI: HTTP %d", e) }
+
+func ghAccountFailure(err error) bool {
+	var status ghHTTPError
+	if errors.As(err, &status) {
+		return status == 401 || status == 403 || status == 404
+	}
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == 4
+}
 func (m *Manager) anonymous(ctx context.Context, endpoint, accept string, limit int64) ([]byte, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -122,7 +167,13 @@ func (s *repoSession) json(ctx context.Context, route string, dest any, limit in
 	return json.Unmarshal(b, dest)
 }
 
-func (m *Manager) fetchRepo(ctx context.Context, r repository, ref, dir string, old *installed) (int64, string, error) {
+type repoRevision struct {
+	id         int64
+	sha        string
+	commitDate time.Time
+}
+
+func (m *Manager) fetchRepo(ctx context.Context, r repository, ref, dir string, old *installed) (repoRevision, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	s := repoSession{m: m, r: r}
@@ -133,43 +184,44 @@ func (m *Manager) fetchRepo(ctx context.Context, r repository, ref, dir string, 
 		Default  string `json:"default_branch"`
 	}
 	if err := s.json(ctx, route, &meta, 256<<10); err != nil {
-		return 0, "", err
+		return repoRevision{}, err
 	}
 	if meta.ID <= 0 || !strings.EqualFold(meta.FullName, r.slug) || old != nil && old.RepoID != meta.ID {
-		return 0, "", errors.New("GitHub repository identity changed")
+		return repoRevision{}, errors.New("GitHub repository identity changed")
 	}
 	if ref == "" {
 		ref = meta.Default
 	}
 	if ref == "" || len(ref) > 1024 {
-		return 0, "", errors.New("invalid GitHub ref")
+		return repoRevision{}, errors.New("invalid GitHub ref")
 	}
 	var commits []struct {
 		SHA    string
-		Commit struct{ Tree struct{ SHA string } }
+		Commit struct {
+			Tree      struct{ SHA string }
+			Committer struct{ Date time.Time }
+		}
 	}
 	if err := s.json(ctx, route+"/commits?per_page=1&sha="+url.QueryEscape(ref), &commits, 1<<20); err != nil {
-		return 0, "", err
+		return repoRevision{}, err
 	}
 	if len(commits) != 1 || !objectID.MatchString(commits[0].SHA) || !objectID.MatchString(commits[0].Commit.Tree.SHA) {
-		return 0, "", errors.New("invalid GitHub commit")
+		return repoRevision{}, errors.New("invalid GitHub commit")
 	}
-	sha := commits[0].SHA
-	if old != nil && old.Revision == sha {
-		return meta.ID, sha, nil
+	rev := repoRevision{meta.ID, commits[0].SHA, commits[0].Commit.Committer.Date.UTC()}
+	if old != nil && old.Revision == rev.sha {
+		return rev, nil
 	}
 	b := newBundle(ctx, dir)
 	if !s.authenticated {
-		data, status, err := m.anonymous(ctx, "https://codeload.github.com/"+r.slug+"/zip/"+sha, "application/zip", maxArchive)
+		data, status, err := m.anonymous(ctx, "https://codeload.github.com/"+r.slug+"/zip/"+rev.sha, "application/zip", maxArchive)
 		if err == nil {
-			return meta.ID, sha, b.unzip(bytes.NewReader(data), int64(len(data)))
+			return rev, b.unzip(bytes.NewReader(data), int64(len(data)))
 		}
 		if !authStatus(status) {
-			return 0, "", err
+			return repoRevision{}, err
 		}
-		if err = s.login(ctx); err != nil {
-			return 0, "", err
-		}
+		s.authenticated = true
 	}
 	// Private GitHub archives redirect to a signed download URL. Instead, fetch
 	// immutable tree and blob objects through the authenticated API itself.
@@ -181,43 +233,41 @@ func (m *Manager) fetchRepo(ctx context.Context, r repository, ref, dir string, 
 		}
 	}
 	if err := s.json(ctx, route+"/git/trees/"+commits[0].Commit.Tree.SHA+"?recursive=1", &tree, 3<<20); err != nil {
-		return 0, "", err
+		return repoRevision{}, err
 	}
 	if tree.Truncated || len(tree.Tree) > maxEntries {
-		return 0, "", errors.New("incomplete or oversized GitHub tree")
+		return repoRevision{}, errors.New("incomplete or oversized GitHub tree")
 	}
 	for _, node := range tree.Tree {
 		directory := node.Type == "tree" && node.Mode == "040000"
 		keep, err := b.reserve(node.Path, node.Size, directory)
 		if err != nil {
-			return 0, "", err
+			return repoRevision{}, err
 		}
 		if !keep {
 			continue
 		}
 		if directory {
 			if err := os.MkdirAll(filepath.Join(dir, filepath.FromSlash(node.Path)), 0700); err != nil {
-				return 0, "", err
+				return repoRevision{}, err
 			}
 			continue
 		}
 		if node.Type != "blob" || (node.Mode != "100644" && node.Mode != "100755") || !objectID.MatchString(node.SHA) {
-			return 0, "", fmt.Errorf("unsupported GitHub tree entry %q", node.Path)
+			return repoRevision{}, fmt.Errorf("unsupported GitHub tree entry %q", node.Path)
 		}
 		data, err := s.api(ctx, route+"/git/blobs/"+node.SHA, "application/vnd.github.raw+json", node.Size)
 		if err != nil {
-			return 0, "", err
+			return repoRevision{}, err
 		}
 		if err = b.write(node.Path, bytes.NewReader(data), node.Size); err != nil {
-			return 0, "", err
+			return repoRevision{}, err
 		}
 	}
-	return meta.ID, sha, nil
+	return rev, nil
 }
 
-// Enterprise environment tokens are not host-scoped. Use credentials registered
-// for the exact hostname by gh auth login. In particular, a pasted HTTPS URL
-// can never direct GH_ENTERPRISE_TOKEN (or a github.com token) to a new host.
+// Ignore inherited tokens, which may not be scoped to the requested host.
 func ghEnv(env []string) []string {
 	var out []string
 	for _, v := range env {
@@ -230,7 +280,19 @@ func ghEnv(env []string) []string {
 	}
 	return append(out, "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "GH_NO_EXTENSION_UPDATE_NOTIFIER=1", "GH_PAGER=")
 }
-func runGH(ctx context.Context, limit int64, args ...string) ([]byte, error) {
+
+type ghCredential struct{ host, token string }
+
+type ghStderr struct{ buf bytes.Buffer }
+
+func (b *ghStderr) Write(p []byte) (int, error) {
+	_, _ = b.buf.Write(p[:min(len(p), (16<<10)-b.buf.Len())])
+	return len(p), nil
+}
+
+var ghHTTPStatus = regexp.MustCompile(`(?m)^gh: [^\r\n]* \(HTTP ([1-5][0-9][0-9])\)\r?$`)
+
+func runGH(ctx context.Context, limit int64, credential ghCredential, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "gh", args...)
@@ -243,6 +305,19 @@ func runGH(ctx context.Context, limit int64, args ...string) ([]byte, error) {
 	cmd.Dir = filepath.Dir(app)
 	prepareCLI(cmd)
 	cmd.Env = ghEnv(os.Environ())
+	if credential.token != "" {
+		if len(args) != 6 || args[0] != "api" || args[1] != "--hostname" || args[2] != credential.host ||
+			args[3] != "-H" || !strings.HasPrefix(args[5], "repos/") {
+			return nil, errors.New("GitHub CLI credential may only be used for its own host's API")
+		}
+		key := "GH_ENTERPRISE_TOKEN"
+		if credential.host == "github.com" || strings.HasSuffix(credential.host, ".ghe.com") {
+			key = "GH_TOKEN"
+		}
+		cmd.Env = append(cmd.Env, key+"="+credential.token)
+	}
+	var stderr ghStderr
+	cmd.Stderr = &stderr
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -250,7 +325,13 @@ func runGH(ctx context.Context, limit int64, args ...string) ([]byte, error) {
 	if err = cmd.Start(); err != nil {
 		return nil, err
 	}
-	b, err := readLimit(out, limit)
+	isAPI := len(args) != 0 && args[0] == "api"
+	outputLimit := limit
+	if isAPI {
+		// GitHub's JSON error body can be larger than the requested blob.
+		outputLimit = max(limit, 16<<10)
+	}
+	b, err := readLimit(out, outputLimit)
 	if err != nil {
 		cancel()
 	}
@@ -262,7 +343,17 @@ func runGH(ctx context.Context, limit int64, args ...string) ([]byte, error) {
 		return nil, ctx.Err()
 	}
 	if waitErr != nil {
+		if isAPI {
+			if match := ghHTTPStatus.FindStringSubmatch(stderr.buf.String()); match != nil {
+				// Diagnostics may contain untrusted text; only surface the status.
+				status, _ := strconv.Atoi(match[1])
+				return nil, ghHTTPError(status)
+			}
+		}
 		return nil, fmt.Errorf("GitHub CLI: %w", waitErr)
+	}
+	if int64(len(b)) > limit {
+		return nil, errors.New("GitHub response exceeds size limit")
 	}
 	return b, nil
 }

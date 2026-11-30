@@ -29,7 +29,8 @@ import (
 type Entry struct {
 	ID, Name, Dir, Source, Ref, Revision string
 	Auto                                 bool
-	RepoID                               int64 // GitHub's stable repository identity; zero for local sources.
+	RepoID                               int64     // GitHub's stable repository identity; zero for local sources.
+	CommitDate                           time.Time `json:",omitzero"`
 }
 
 type installed struct {
@@ -42,7 +43,7 @@ type installed struct {
 type Manager struct {
 	root string
 	http *http.Client
-	gh   func(context.Context, int64, ...string) ([]byte, error)
+	gh   func(context.Context, int64, ghCredential, ...string) ([]byte, error)
 }
 
 func New(root string) *Manager {
@@ -140,6 +141,8 @@ func (m *Manager) Load(entry Entry) (*plugin.Plugin, error) {
 		if !ok {
 			return fs.ErrNotExist
 		}
+		// Backfilling the date does not change the installed snapshot.
+		entry.CommitDate = record.CommitDate
 		if m.entry(record) != entry {
 			return errors.New("plugin installation changed; reload the provider")
 		}
@@ -263,20 +266,23 @@ func (m *Manager) install(ctx context.Context, source, ref string, auto bool, ex
 	if err = os.Mkdir(dir, 0700); err != nil {
 		return Entry{}, err
 	}
-	var revision string
-	var repoID int64
+	var remote repoRevision
 	if s.repo != nil {
-		repoID, revision, err = m.fetchRepo(ctx, *s.repo, ref, dir, expected)
+		remote, err = m.fetchRepo(ctx, *s.repo, ref, dir, expected)
 	} else {
 		err = copyLocal(ctx, s.name, dir)
 	}
 	if err != nil {
 		return Entry{}, err
 	}
+	revision := remote.sha
 	unchanged := expected != nil && s.repo != nil && expected.Revision == revision
 	var r, reviewed installed
 	if unchanged {
 		r = *expected
+		if r.CommitDate.IsZero() {
+			r.CommitDate = remote.commitDate
+		}
 	} else {
 		if dir, err = pluginRoot(dir); err != nil {
 			return Entry{}, err
@@ -293,7 +299,7 @@ func (m *Manager) install(ctx context.Context, source, ref string, auto bool, ex
 			}
 		}
 		network := normalizeNetwork(manifest.Network)
-		r = installed{Entry: Entry{ID: manifest.ID, Name: manifest.Name, Dir: "version-" + rand.Text(), Source: s.name, Ref: ref, Revision: revision, Auto: auto, RepoID: repoID}, Network: network, WAMResource: manifest.WAMResource, WAMClientID: manifest.WAMClientID}
+		r = installed{Entry: Entry{ID: manifest.ID, Name: manifest.Name, Dir: "version-" + rand.Text(), Source: s.name, Ref: ref, Revision: revision, Auto: auto, RepoID: remote.id, CommitDate: remote.commitDate}, Network: network, WAMResource: manifest.WAMResource, WAMClientID: manifest.WAMClientID}
 		if expected != nil && (expected.ID != r.ID || expected.WAMResource != r.WAMResource || expected.WAMClientID != r.WAMClientID || !slices.Equal(expected.Network, r.Network)) {
 			return Entry{}, errors.New("plugin identity or permissions changed; explicit installation required")
 		}
@@ -330,6 +336,13 @@ func (m *Manager) install(ctx context.Context, source, ref string, auto bool, ex
 		}
 		if ok && (old.Source != r.Source || old.RepoID != r.RepoID) {
 			return fmt.Errorf("plugin %q already installed from another source", r.ID)
+		}
+		if unchanged {
+			if old.CommitDate.Equal(r.CommitDate) {
+				return nil
+			}
+			index[r.ID] = r
+			return m.save(index)
 		}
 		if expected != nil && old.Revision == r.Revision {
 			r = old

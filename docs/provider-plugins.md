@@ -8,7 +8,9 @@
 | GitHub | `owner/repo` 或 `https://github.com/owner/repo` | 默认分支，或填写的分支、tag、commit 对应的版本 |
 | GitHub Enterprise | `https://github.example.com/owner/repo` | 使用已登录该主机且有读取权限的 GitHub CLI |
 
-公共 GitHub 仓库优先匿名读取；私有仓库使用本机 `gh` 的登录状态。**Automatic updates** 按插件勾选，检查间隔使用 **General → Check frequency**。分支会跟踪新提交；需要可复现版本时填写完整 commit SHA。更新改变网络或 WAM 权限时，保留当前版本，请重新审核安装。
+公共 GitHub 仓库优先匿名读取；私有仓库先用本机 `gh` 在该主机的当前账号，遇到访问错误时再尝试同一主机上其他已登录的账号。`gh` 的默认账号保持不变。插件卡片并排显示已安装的 GitHub 提交和本地时间，旧安装会在下次成功检查更新时补齐日期。
+
+**Automatic updates** 按插件勾选，检查间隔使用 **General → Check frequency**。分支会跟踪新提交；需要可复现版本时填写完整 commit SHA。更新改变网络或 WAM 权限时，保留当前版本，请重新审核安装。
 
 ## 写一个插件
 
@@ -33,6 +35,8 @@
 `network` 使用小写、无端口的 HTTPS origin。插件可在 `headers` 中提供 `X-*` 和协议扩展头；宿主设置授权和默认内容类型。JS 不能读取文件、启动进程或直接发网络请求。
 
 Gateway 请求的 `requestHeaders` 按标准 HTTP 大小写提供头名，每个头的值都是字符串数组。宿主保留认证头（如 `Authorization`、`X-Api-Key`）、Cookie、`Host`、连接和消息传输相关的头。默认只转发 `Anthropic-Version`、`Anthropic-Beta` 和 `OpenAI-Beta`；插件可用 `forwardHeaders` 覆盖、删除或添加其他端到端头。用数组设置全部值，用 `null` 或空数组删除。比如 `{forwardHeaders: {"Anthropic-Beta": ["feature-a"], "X-Custom-Feature": ["on"]}}` 会替换 beta 列表并添加自定义头。
+
+开启 Gateway 的 **HTTP request inspection (GoVisual)** 后，入站请求的 trace 会显示插件的上游 HTTP 调用，包括插件处理后的请求头和上游响应。每个方向最多采集 1 MiB 的正文；宿主注入的 WAM 访问令牌不进入采集。
 
 ## Windows WAM 登录
 

@@ -133,8 +133,10 @@ type responseBody struct {
 
 func (b *responseBody) Close() error { defer b.done(); return b.ReadCloser.Close() }
 
-// Attach the bearer only to the private outbound request. No JS hook, gateway
-// diagnostic transport or redirect handler receives the credential.
+type transportFunc func(*http.Request) (*http.Response, error)
+
+func (f transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func (c *Client) Do(r *http.Request) (*http.Response, error) {
 	if !c.allowed(r.URL) {
 		return nil, errors.New("plugin request denied for this origin")
@@ -145,21 +147,33 @@ func (c *Client) Do(r *http.Request) (*http.Response, error) {
 	ctx, cancel := context.WithCancel(r.Context())
 	stop := context.AfterFunc(c.lifetime, cancel)
 	done := func() { stop(); cancel() }
-	req := r.Clone(ctx)
+	var token string
 	if c.source != nil {
-		token, err := c.source.Token(ctx)
+		var err error
+		token, err = c.source.Token(ctx)
 		if err != nil {
 			done()
 			return nil, err
 		}
-		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := c.http.Do(req)
+	// Attach the bearer below the diagnostic transport and keep the private
+	// request out of the response handed back to it.
+	send := transportFunc(func(out *http.Request) (*http.Response, error) {
+		req := out.Clone(out.Context())
+		if c.source != nil {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := c.http.Do(req)
+		if resp != nil {
+			resp.Request = r
+		}
+		return resp, err
+	})
+	resp, err := provider.TraceHTTPTransport(send).RoundTrip(r.WithContext(ctx))
 	if err != nil {
 		done()
 		return nil, err
 	}
-	resp.Request = r
 	resp.Body = &responseBody{resp.Body, done}
 	return resp, nil
 }

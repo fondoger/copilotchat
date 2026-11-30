@@ -183,7 +183,11 @@ func (a *app) pluginSettings(c *ui.Context) {
 			if len(rev) > 12 {
 				rev = rev[:12]
 			}
-			ui.Text(c, "Installed revision: "+rev).FontSize(12)
+			installed := "Installed revision: " + rev
+			if !entry.CommitDate.IsZero() {
+				installed += " · " + entry.CommitDate.Local().Format("2006-01-02 15:04")
+			}
+			ui.Text(c, installed).FontSize(12)
 			auto := entry.Auto
 			ui.Checkbox(c.Key("auto-"+entry.ID), &auto, "Automatic updates").Disabled(busy).OnChange(func() {
 				a.runPluginOp("Saving update preference", func(context.Context) error { return a.pluginManager.SetAuto(entry.ID, auto) })
