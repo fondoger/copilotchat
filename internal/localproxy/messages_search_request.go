@@ -163,8 +163,12 @@ func (c *messagesSearchContext) request(dst object, original object) error {
 	}
 	dst["tools"] = tools
 	input := []any{}
+	hasAdditionalTools := false
 	for _, value := range array(dst["input"]) {
 		item := obj(value)
+		if item["type"] == "additional_tools" {
+			hasAdditionalTools = true
+		}
 		if item["type"] == "function_call" && item["name"] == c.name {
 			if c.mode != "client" {
 				return errors.New("hosted search cannot be replayed as a client function")
@@ -189,7 +193,7 @@ func (c *messagesSearchContext) request(dst object, original object) error {
 	}
 	dst["input"] = input
 	choice := dst["tool_choice"]
-	if selected := obj(choice); selected != nil && selected["name"] == c.name || choice == "required" && len(tools) == 1 {
+	if selected := obj(choice); selected != nil && selected["name"] == c.name || choice == "required" && len(tools) == 1 && !hasAdditionalTools {
 		return errors.New("native tool search does not support forced tool_choice; use auto or omit tool_choice")
 	}
 	return nil

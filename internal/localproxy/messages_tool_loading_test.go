@@ -76,6 +76,78 @@ func TestMessagesDeferredToolsWithoutReferences(t *testing.T) {
 	}
 }
 
+func TestMessagesInlineToolAddition(t *testing.T) {
+	const addition = `{"type":"tool_addition","cache_control":{"type":"ephemeral"},"tool":{"type":"tool_definition","definition":{"name":"Skill","description":"Run a skill","input_schema":{"type":"object","properties":{"skill":{"type":"string"}},"required":["skill"]}}}}`
+	for _, test := range []struct {
+		model  string
+		native bool
+	}{
+		{"gpt-6.1-terra", true},
+		{"grok-4.7", false},
+	} {
+		t.Run(test.model, func(t *testing.T) {
+			src := parsed(t, `{"messages":[
+				{"role":"user","content":"start"},
+				{"role":"assistant","content":[{"type":"tool_use","id":"s","name":"ToolSearch","input":{"query":"read"}}]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"s","content":[{"type":"tool_reference","tool_name":"read"}]}]},
+				{"role":"system","content":[{"type":"text","text":"Skill is now available"},`+addition+`,{"type":"text","text":"after addition"}]},
+				{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Skill","input":{"skill":"example"}}]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"done"}]}
+			]}`)
+			src["tools"] = []any{claudeSearchTool(), object{"name": "read", "defer_loading": true, "input_schema": object{"type": "object"}}}
+			encoded, _, err := messagesToResponses(encodedDiscovery(t, src), provider.Model{ID: test.model})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := parsed(t, string(encoded))
+			input, tools := array(got["input"]), array(got["tools"])
+			if len(input) < 7 || obj(array(obj(input[3])["content"])[0])["text"] != "Skill is now available" {
+				t.Fatalf("system text was not preserved: %s", encoded)
+			}
+			var skill object
+			after := 4
+			if test.native {
+				if len(tools) != 1 || obj(tools[0])["type"] != "tool_search" || obj(input[2])["type"] != "tool_search_output" {
+					t.Fatalf("native search did not remain intact: %s", encoded)
+				}
+				item := obj(input[4])
+				if item["type"] != "additional_tools" || item["role"] != "developer" || len(array(item["tools"])) != 1 {
+					t.Fatalf("missing in-place Responses tool declaration: %s", encoded)
+				}
+				skill = obj(array(item["tools"])[0])
+				after++
+			} else {
+				if len(tools) != 3 || obj(tools[1])["name"] != "read" || obj(input[2])["type"] != "function_call_output" {
+					t.Fatalf("compatible tool loading did not remain intact: %s", encoded)
+				}
+				skill = obj(tools[2])
+			}
+			definition := obj(obj(parsed(t, addition)["tool"])["definition"])
+			want := object{"type": "function", "name": "Skill", "description": "Run a skill", "parameters": definition["input_schema"], "strict": false}
+			if !reflect.DeepEqual(skill, want) ||
+				obj(array(obj(input[after])["content"])[0])["text"] != "after addition" ||
+				obj(input[after+1])["call_id"] != "a" || obj(input[after+2])["call_id"] != "a" ||
+				obj(got["prompt_cache_options"])["mode"] != "implicit" {
+				t.Fatalf("tool definition, message order, call history or cache mode changed: %s", encoded)
+			}
+		})
+	}
+}
+
+func TestMessagesInlineToolAdditionRejectsMalformedDefinitions(t *testing.T) {
+	for _, test := range []struct{ role, tool, want string }{
+		{"system", `{"type":"unknown"}`, "requires a tool_definition"},
+		{"system", `{"type":"tool_definition","definition":{"name":"later","defer_loading":true}}`, "requires an immediately available tool"},
+		{"user", `{"type":"tool_definition","definition":{"name":"Skill"}}`, "cannot be converted"},
+	} {
+		body := `{"messages":[{"role":"` + test.role + `","content":[{"type":"tool_addition","tool":` + test.tool + `}]}]}`
+		_, _, err := messagesToResponses([]byte(body), provider.Model{ID: "gpt-6.1-terra"})
+		if err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("expected %q, got %v", test.want, err)
+		}
+	}
+}
+
 func TestMessagesToolLoadingRejectsUnknownReferencesAndInvalidCacheMarkers(t *testing.T) {
 	for _, test := range []struct {
 		name, tools, content, want string

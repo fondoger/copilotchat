@@ -95,13 +95,20 @@ Responses 的历史中有两种提供工具定义的方式：
 | OpenAI Responses | `type:"tool_search"`，`execution:"server"` 或省略 | `type:"tool_search"`，`execution:"client"` |
 | Anthropic Messages | regex／BM25 内置 `type` | 普通自定义工具，由名称、描述、参数和客户端实现约定行为 |
 
-## 二、Claude Code：客户端搜索，后续补定义
+## 二、Claude Code：延迟加载与会话中途新增
+
+Claude Code 会分两种情况提供工具定义。区别在于工具什么时候进入客户端的可用目录：
+
+| 情况 | 请求怎么传 |
+| --- | --- |
+| 客户端事先知道工具存在，先等模型搜索 | 定义随顶层 `tools` 传送，并标记 `defer_loading:true`。客户端搜索模式可以等搜索命中后才把定义随下一个请求补上；历史中的 `tool_reference` 指明要加载哪个工具。 |
+| 工具在会话开始后才变为可用 | 客户端可在 `messages` 中插入一条 `role:"system"` 的消息，用 `tool_addition` 携带完整定义，表示该工具从这里起可以直接调用。中途新增的工具也可以先加入搜索目录，继续走 `ToolSearch`。 |
 
 ### 证据范围
 
 本节依据非官方源码镜像 `tanbiralam/claude-code`，快照提交为 `6f6f12b37f529488b10e53928dd5508bb93535c7`（2026-05-07），主要请求代码对应镜像中的 2026-03-31 源码。镜像声明来自 source map，并含构建修补，结论限于该快照。
 
-官方文档可交叉确认按需加载这一产品行为。首轮过滤和后续 schema 构造来自静态源码分析，本文未进行真实 Anthropic 订阅抓包。
+官方文档可交叉确认按需加载这一产品行为。首轮过滤和搜索命中后的 schema 构造来自静态源码分析。会话中途新增工具的例子来自本地网关抓包。
 
 ### 搜索与定义加载
 
@@ -139,6 +146,28 @@ Claude Code 调用对应 MCP 服务
 ```
 
 命中定义仍标记 `defer_loading:true`：API 根据历史引用在对话内展开 schema。快照从历史 `tool_reference` 提取已发现名称，以此决定每次请求发送哪些定义。
+
+### 会话中途新增工具
+
+2026-11-30，网关捕获到 Claude Code 2.1.331 在同一会话中用两种方式提供工具：`SendMessage` 在顶层 `tools` 中标记为延迟加载，由历史中的 `tool_reference` 引用；`Skill` 在会话中途变为可用，客户端在 `messages[102]` 中附上它的定义。下面省略了描述和实际参数：
+
+```json
+{
+  "role": "system",
+  "content": [
+    {"type": "text", "text": "The following tools just became available and are ready to use:\nSkill"},
+    {
+      "type": "tool_addition",
+      "tool": {
+        "type": "tool_definition",
+        "definition": {"name": "Skill", "input_schema": {"type": "object"}}
+      }
+    }
+  ]
+}
+```
+
+同一条消息还告知模型，刚加入的 `Monitor` 需要通过 `ToolSearch` 加载。抓包中的成功和失败请求都带有 `inline-tools` 和 `mid-conversation-tool-changes` beta 请求头；失败请求实际出现了 `tool_addition`，当时的网关只接受 `system` 消息中的文本块，因此返回 400。
 
 ### 启用条件
 
@@ -255,6 +284,8 @@ Codex 声明原生客户端搜索：
 | Codex 原生 Responses 搜索 | 保留原生声明、搜索结果、namespace 和历史 | 原生 Responses 输出 |
 
 客户端提供的原生 `additional_tools` 项保持透传。
+
+Claude Code 在 `system` 消息中发来的 `tool_addition` 会转换为 GPT Responses 历史中同一位置的 `additional_tools`，不改动顶层工具表。非 GPT Responses 上游兼容路径将新增函数并入本次请求的顶层 `tools`，该路径无法保留工具在历史中的加入位置。原生 Messages 上游继续透传。
 
 网关生成的 Codex 模型目录对非 GPT Responses 上游设置 `supports_search_tool:false`；GPT Responses 和 Messages-only 模型按普通工具能力声明搜索支持。这一保守策略用于避免兼容转换改变顶层工具表所带来的缓存前缀风险。GPT 客户端搜索的后续缓存实测见[Tool Search 流式兼容与缓存前缀](tool-search-stream-compatibility.md)。
 

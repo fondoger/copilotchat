@@ -135,6 +135,8 @@ func convertMessagesRequest(body []byte, model provider.Model, explicit bool) ([
 	}
 	dst := object{"model": model.ID, "stream": stream, "store": false, "include": []string{"reasoning.encrypted_content"}}
 	input := []any{}
+	var inlineTools []any
+	nativeInline := usesNativeToolSearch(model.ID)
 	if system := src["system"]; system != nil {
 		parts := []any{}
 		// Retained cache markers need the original block boundaries.
@@ -188,6 +190,19 @@ func convertMessagesRequest(body []byte, model provider.Model, explicit bool) ([
 		}
 		for _, value := range array(content) {
 			block := obj(value)
+			if role == "system" && block["type"] == "tool_addition" {
+				tool, err := convertMessagesToolAddition(block, model)
+				if err != nil {
+					return nil, false, nil, fmt.Errorf("messages[%d]: %w", index, err)
+				}
+				flush()
+				if nativeInline {
+					input = append(input, object{"type": "additional_tools", "role": "developer", "tools": []any{tool}})
+				} else {
+					inlineTools = append(inlineTools, tool)
+				}
+				continue
+			}
 			if instruction {
 				// Recent Claude Code puts environment/reminder text in system
 				// messages between turns. Keep its priority and original position
@@ -308,32 +323,26 @@ func convertMessagesRequest(body []byte, model provider.Model, explicit bool) ([
 			search = true
 			continue
 		}
-		if kind != "" && kind != "custom" {
-			return nil, false, nil, fmt.Errorf("server tool %q is not supported by the Responses bridge; use client-side tools", kind)
-		}
-		if text(tool["name"]) == "" {
-			return nil, false, nil, errors.New("tool name is required")
-		}
-		schema := tool["input_schema"]
-		if schema == nil {
-			schema = object{"type": "object", "properties": object{}}
-		}
-		strict := false
-		if value, exists := tool["strict"]; exists {
-			var ok bool
-			strict, ok = value.(bool)
-			if !ok {
-				return nil, false, nil, errors.New("tool strict must be a boolean")
-			}
-		}
-		if strict && !model.StructuredOutputs {
-			return nil, false, nil, errors.New("model does not advertise strict tool schemas")
-		}
-		mapped := object{"type": "function", "name": tool["name"], "parameters": schema, "strict": strict}
-		if v, ok := tool["description"]; ok {
-			mapped["description"] = v
+		mapped, err := messagesFunctionTool(tool, model)
+		if err != nil {
+			return nil, false, nil, err
 		}
 		tools = append(tools, mapped)
+	}
+	if len(inlineTools) != 0 {
+		names := make(map[string]bool, len(tools)+len(inlineTools))
+		for _, value := range tools {
+			names[text(obj(value)["name"])] = true
+		}
+		for _, value := range inlineTools {
+			name := text(obj(value)["name"])
+			if names[name] {
+				return nil, false, nil, fmt.Errorf("duplicate tool name %q in tool_addition", name)
+			}
+			names[name] = true
+		}
+		// Compatible Responses targets only accept functions in the top-level list.
+		tools = append(tools, inlineTools...)
 	}
 	if len(tools) > 0 {
 		dst["tools"] = tools
