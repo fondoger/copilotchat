@@ -533,7 +533,7 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	if converted {
 		if convertedToChat {
-			writeChatMessagesResponse(w, response, envelope.Model, stream)
+			writeChatMessagesResponse(w, response, envelope.Model, model.Model.ID, stream)
 			return
 		}
 		writeMessagesResponse(w, response, envelope.Model, stream, messagesSearch)
@@ -541,7 +541,7 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	if reverse {
 		if reverseToChat {
-			writeChatResponsesResponse(w, response, envelope.Model, stream, bridge)
+			writeChatResponsesResponse(w, response, envelope.Model, model.Model.ID, stream, bridge)
 			return
 		}
 		writeResponsesResponse(w, response, envelope.Model, stream, bridge)

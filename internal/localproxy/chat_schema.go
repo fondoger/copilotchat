@@ -18,8 +18,11 @@ const (
 	chatReasoningZlib            = "z1:"
 )
 
-func encodeChatReasoning(prefix, opaque, rtext string) string {
+func encodeChatReasoning(prefix, modelID, opaque, rtext string) string {
 	payload := object{}
+	if modelID != "" {
+		payload["model"] = modelID
+	}
 	if opaque != "" {
 		payload["opaque"] = opaque
 	}
@@ -37,7 +40,7 @@ func encodeChatReasoning(prefix, opaque, rtext string) string {
 	return prefix + base64.RawStdEncoding.EncodeToString(data)
 }
 
-func decodeChatReasoning(prefix, encoded string) (opaque, rtext string, ok bool, err error) {
+func decodeChatReasoning(prefix, expectedModel, encoded string) (opaque, rtext string, ok bool, err error) {
 	body, matched := strings.CutPrefix(encoded, prefix)
 	if !matched {
 		return "", "", false, nil
@@ -64,6 +67,9 @@ func decodeChatReasoning(prefix, encoded string) (opaque, rtext string, ok bool,
 	item, err := decodeObject(data)
 	if err != nil {
 		return "", "", true, errors.New("invalid Chat Completions reasoning state")
+	}
+	if origin := text(item["model"]); origin != "" && expectedModel != "" && origin != expectedModel {
+		return "", "", false, nil
 	}
 	return text(item["opaque"]), text(item["text"]), true, nil
 }
@@ -148,24 +154,35 @@ func normalizeSchemaNode(v any) object {
 				dst[k] = normalizeSchemaNode(val)
 			}
 		case "type":
-			if list := array(val); list != nil {
-				// JSON Schema type array e.g. ["string", "null"] -> anyOf.
-				branches := make([]any, 0, len(list))
-				for _, item := range list {
-					if s, ok := item.(string); ok && s != "" {
-						branches = append(branches, object{"type": s})
-					}
-				}
-				if len(branches) == 1 {
-					dst["type"] = obj(branches[0])["type"]
-				} else if len(branches) > 1 {
-					dst["anyOf"] = branches
-				}
-			} else {
+			// Type arrays are converted deterministically after the loop so they
+			// never collide with an existing anyOf depending on map iteration order.
+			if array(val) == nil {
 				dst[k] = val
 			}
 		default:
 			dst[k] = val
+		}
+	}
+	if list := array(src["type"]); list != nil {
+		branches := make([]any, 0, len(list))
+		seen := make(map[string]bool, len(list))
+		for _, item := range list {
+			if s, ok := item.(string); ok && s != "" && !seen[s] {
+				seen[s] = true
+				branches = append(branches, object{"type": s})
+			}
+		}
+		if len(branches) == 1 {
+			dst["type"] = obj(branches[0])["type"]
+		} else if len(branches) > 1 {
+			if existing := array(dst["anyOf"]); existing != nil {
+				delete(dst, "anyOf")
+				allOf := append([]any(nil), array(dst["allOf"])...)
+				allOf = append(allOf, object{"anyOf": existing}, object{"anyOf": branches})
+				dst["allOf"] = allOf
+			} else {
+				dst["anyOf"] = branches
+			}
 		}
 	}
 	// Draft-04 boolean exclusiveMinimum/exclusiveMaximum -> Draft-07+ numeric form.

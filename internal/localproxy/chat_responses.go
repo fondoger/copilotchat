@@ -280,7 +280,7 @@ func responsesToChatRequest(body []byte, model provider.Model) ([]byte, bool, *r
 			if len(pending) > 0 {
 				return fail(errors.New("assistant reasoning precedes pending tool results"))
 			}
-			opaque, rtext, matched, err := decodeChatReasoning(chatResponsesReasoningPrefix, text(item["encrypted_content"]))
+			opaque, rtext, matched, err := decodeChatReasoning(chatResponsesReasoningPrefix, model.ID, text(item["encrypted_content"]))
 			if err != nil {
 				return fail(err)
 			}
@@ -468,7 +468,7 @@ func chatToolToResponseItem(id, name, rawArgs string, bridge *responsesBridge) (
 	})
 }
 
-func chatReasoningResponseItem(respID, opaque, rtext string) object {
+func chatReasoningResponseItem(respID, upstreamModel, opaque, rtext string) object {
 	summary := []any{}
 	if rtext != "" {
 		summary = append(summary, object{"type": "summary_text", "text": rtext})
@@ -477,11 +477,11 @@ func chatReasoningResponseItem(respID, opaque, rtext string) object {
 		"type":              "reasoning",
 		"id":                "rs_" + respID,
 		"summary":           summary,
-		"encrypted_content": encodeChatReasoning(chatResponsesReasoningPrefix, opaque, rtext),
+		"encrypted_content": encodeChatReasoning(chatResponsesReasoningPrefix, upstreamModel, opaque, rtext),
 	}
 }
 
-func chatCompletionToResponse(completion object, model string, bridge *responsesBridge) (object, error) {
+func chatCompletionToResponse(completion object, model, upstreamModel string, bridge *responsesBridge) (object, error) {
 	if err := chatStreamError(completion); err != nil {
 		return nil, err
 	}
@@ -494,39 +494,57 @@ func chatCompletionToResponse(completion object, model string, bridge *responses
 	if msg == nil {
 		return nil, errors.New("Chat Completions choice has no message")
 	}
+	if upstreamModel == "" {
+		upstreamModel = model
+	}
 	respID := responsesID(completion)
 	finish := text(choice["finish_reason"])
 	status := "completed"
 	var incomplete any
-	if finish == "length" {
+	switch finish {
+	case "length":
 		status = "incomplete"
 		incomplete = object{"reason": "max_output_tokens"}
+	case "content_filter":
+		status = "incomplete"
+		incomplete = object{"reason": "content_filter"}
 	}
 
 	output := []any{}
 	opaque := text(msg["reasoning_opaque"])
 	rtext := text(msg["reasoning_text"])
 	if opaque != "" || rtext != "" {
-		output = append(output, chatReasoningResponseItem(respID, opaque, rtext))
+		output = append(output, chatReasoningResponseItem(respID, upstreamModel, opaque, rtext))
 	}
+	msgSeq := 0
 	if s := text(msg["content"]); s != "" {
-		part := object{"type": "output_text", "text": s, "annotations": []any{}}
-		if finish == "content_filter" {
-			part = object{"type": "refusal", "refusal": s}
-		}
 		output = append(output, object{
 			"type":    "message",
-			"id":      respID + "_msg_0",
+			"id":      fmt.Sprintf("%s_msg_%d", respID, msgSeq),
 			"role":    "assistant",
 			"status":  status,
-			"content": []any{part},
+			"content": []any{object{"type": "output_text", "text": s, "annotations": []any{}}},
 		})
+		msgSeq++
+	}
+	if r := text(msg["refusal"]); r != "" {
+		output = append(output, object{
+			"type":    "message",
+			"id":      fmt.Sprintf("%s_msg_%d", respID, msgSeq),
+			"role":    "assistant",
+			"status":  status,
+			"content": []any{object{"type": "refusal", "refusal": r}},
+		})
+		msgSeq++
 	}
 	for _, v := range array(msg["tool_calls"]) {
 		tc := obj(v)
 		fn := obj(tc["function"])
 		item, err := chatToolToResponseItem(text(tc["id"]), text(fn["name"]), text(fn["arguments"]), bridge)
 		if err != nil {
+			if finish == "length" {
+				continue
+			}
 			return nil, err
 		}
 		output = append(output, item)
@@ -544,7 +562,7 @@ func chatCompletionToResponse(completion object, model string, bridge *responses
 	}, nil
 }
 
-func writeChatResponsesResponse(w http.ResponseWriter, response *http.Response, model string, stream bool, bridge *responsesBridge) {
+func writeChatResponsesResponse(w http.ResponseWriter, response *http.Response, model, upstreamModel string, stream bool, bridge *responsesBridge) {
 	w.Header().Set("Cache-Control", "no-store")
 	if response.StatusCode >= 400 {
 		data, _ := io.ReadAll(io.LimitReader(response.Body, MaxBody))
@@ -558,7 +576,7 @@ func writeChatResponsesResponse(w http.ResponseWriter, response *http.Response, 
 	}
 	if strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream") {
 		if stream {
-			s := newChatResponsesStream(w, model, bridge)
+			s := newChatResponsesStream(w, model, upstreamModel, bridge)
 			done, err := readChatEvents(response.Body, s.chunk)
 			if err != nil {
 				s.fail(err)
@@ -583,7 +601,7 @@ func writeChatResponsesResponse(w http.ResponseWriter, response *http.Response, 
 			writeResponsesError(w, 502, "Chat Completions stream ended unexpectedly")
 			return
 		}
-		writeChatResponseJSON(w, acc.completion(), model, false, bridge)
+		writeChatResponseJSON(w, acc.completion(), model, upstreamModel, false, bridge)
 		return
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, MaxBody+1))
@@ -596,11 +614,11 @@ func writeChatResponsesResponse(w http.ResponseWriter, response *http.Response, 
 		writeResponsesError(w, 502, "Provider returned invalid Chat Completions JSON")
 		return
 	}
-	writeChatResponseJSON(w, parsed, model, stream, bridge)
+	writeChatResponseJSON(w, parsed, model, upstreamModel, stream, bridge)
 }
 
-func writeChatResponseJSON(w http.ResponseWriter, completion object, model string, stream bool, bridge *responsesBridge) {
-	converted, err := chatCompletionToResponse(completion, model, bridge)
+func writeChatResponseJSON(w http.ResponseWriter, completion object, model, upstreamModel string, stream bool, bridge *responsesBridge) {
+	converted, err := chatCompletionToResponse(completion, model, upstreamModel, bridge)
 	if err != nil {
 		writeResponsesError(w, 502, err.Error())
 		return
@@ -610,7 +628,7 @@ func writeChatResponseJSON(w http.ResponseWriter, completion object, model strin
 		_ = json.NewEncoder(w).Encode(converted)
 		return
 	}
-	s := newChatResponsesStream(w, model, bridge)
+	s := newChatResponsesStream(w, model, upstreamModel, bridge)
 	if err := s.emitCompleteResponse(converted); err != nil {
 		s.fail(err)
 	}
@@ -630,6 +648,7 @@ type chatResponsesToolState struct {
 type chatResponsesStream struct {
 	w               http.ResponseWriter
 	model           string
+	upstreamModel   string
 	bridge          *responsesBridge
 	id              string
 	seenChunk       bool
@@ -638,6 +657,8 @@ type chatResponsesStream struct {
 	output          []any
 	msgAdded        bool
 	msgClosed       bool
+	msgIsRefusal    bool
+	msgSeq          int
 	msgOutputIndex  int
 	msgItemID       string
 	msgText         strings.Builder
@@ -648,8 +669,11 @@ type chatResponsesStream struct {
 	reasoningOpaque string
 }
 
-func newChatResponsesStream(w http.ResponseWriter, model string, bridge *responsesBridge) *chatResponsesStream {
-	return &chatResponsesStream{w: w, model: model, bridge: bridge, output: []any{}, tools: map[int]*chatResponsesToolState{}}
+func newChatResponsesStream(w http.ResponseWriter, model, upstreamModel string, bridge *responsesBridge) *chatResponsesStream {
+	if upstreamModel == "" {
+		upstreamModel = model
+	}
+	return &chatResponsesStream{w: w, model: model, upstreamModel: upstreamModel, bridge: bridge, output: []any{}, tools: map[int]*chatResponsesToolState{}}
 }
 
 func (s *chatResponsesStream) send(kind string, value object) error {
@@ -704,21 +728,85 @@ func (s *chatResponsesStream) isDeferredTool(name string) bool {
 	return false
 }
 
+func (s *chatResponsesStream) hasEarlierUnstreamedTool(idx int) bool {
+	for i := 0; i < idx; i++ {
+		if st := s.tools[i]; st == nil || !st.streamed {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *chatResponsesStream) openMessage(refusal bool) error {
+	if s.msgAdded && !s.msgClosed {
+		if s.msgIsRefusal == refusal {
+			return nil
+		}
+		if err := s.closeMessage("completed"); err != nil {
+			return err
+		}
+	}
+	if err := s.ensureStarted(); err != nil {
+		return err
+	}
+	s.msgAdded = true
+	s.msgClosed = false
+	s.msgIsRefusal = refusal
+	s.msgText.Reset()
+	s.msgOutputIndex = len(s.output)
+	s.msgItemID = fmt.Sprintf("%s_msg_%d", s.id, s.msgSeq)
+	s.msgSeq++
+	emptyPart := object{"type": "output_text", "text": "", "annotations": []any{}}
+	if refusal {
+		emptyPart = object{"type": "refusal", "refusal": ""}
+	}
+	item := object{
+		"type":    "message",
+		"id":      s.msgItemID,
+		"role":    "assistant",
+		"status":  "in_progress",
+		"content": []any{emptyPart},
+	}
+	s.output = append(s.output, item)
+	if err := s.send("response.output_item.added", object{"output_index": s.msgOutputIndex, "item": item}); err != nil {
+		return err
+	}
+	return s.send("response.content_part.added", object{
+		"item_id":       s.msgItemID,
+		"output_index":  s.msgOutputIndex,
+		"content_index": 0,
+		"part":          emptyPart,
+	})
+}
+
 func (s *chatResponsesStream) closeMessage(status string) error {
 	if !s.msgAdded || s.msgClosed {
 		return nil
 	}
 	s.msgClosed = true
 	full := s.msgText.String()
-	part := object{"type": "output_text", "text": full, "annotations": []any{}}
-	if err := s.send("response.output_text.done", object{
-		"item_id":       s.msgItemID,
-		"output_index":  s.msgOutputIndex,
-		"content_index": 0,
-		"text":          full,
-		"annotations":   []any{},
-	}); err != nil {
-		return err
+	var part object
+	if s.msgIsRefusal {
+		part = object{"type": "refusal", "refusal": full}
+		if err := s.send("response.refusal.done", object{
+			"item_id":       s.msgItemID,
+			"output_index":  s.msgOutputIndex,
+			"content_index": 0,
+			"refusal":       full,
+		}); err != nil {
+			return err
+		}
+	} else {
+		part = object{"type": "output_text", "text": full, "annotations": []any{}}
+		if err := s.send("response.output_text.done", object{
+			"item_id":       s.msgItemID,
+			"output_index":  s.msgOutputIndex,
+			"content_index": 0,
+			"text":          full,
+			"annotations":   []any{},
+		}); err != nil {
+			return err
+		}
 	}
 	if err := s.send("response.content_part.done", object{
 		"item_id":       s.msgItemID,
@@ -769,33 +857,8 @@ func (s *chatResponsesStream) chunk(c object) error {
 		s.reasoningText.WriteString(rtext)
 	}
 	if content := text(delta["content"]); content != "" {
-		if err := s.ensureStarted(); err != nil {
+		if err := s.openMessage(false); err != nil {
 			return err
-		}
-		if !s.msgAdded {
-			s.msgAdded = true
-			s.msgOutputIndex = len(s.output)
-			s.msgItemID = s.id + "_msg_0"
-			emptyPart := object{"type": "output_text", "text": "", "annotations": []any{}}
-			item := object{
-				"type":    "message",
-				"id":      s.msgItemID,
-				"role":    "assistant",
-				"status":  "in_progress",
-				"content": []any{emptyPart},
-			}
-			s.output = append(s.output, item)
-			if err := s.send("response.output_item.added", object{"output_index": s.msgOutputIndex, "item": item}); err != nil {
-				return err
-			}
-			if err := s.send("response.content_part.added", object{
-				"item_id":       s.msgItemID,
-				"output_index":  s.msgOutputIndex,
-				"content_index": 0,
-				"part":          emptyPart,
-			}); err != nil {
-				return err
-			}
 		}
 		s.msgText.WriteString(content)
 		if err := s.send("response.output_text.delta", object{
@@ -803,6 +866,20 @@ func (s *chatResponsesStream) chunk(c object) error {
 			"output_index":  s.msgOutputIndex,
 			"content_index": 0,
 			"delta":         content,
+		}); err != nil {
+			return err
+		}
+	}
+	if refusal := text(delta["refusal"]); refusal != "" {
+		if err := s.openMessage(true); err != nil {
+			return err
+		}
+		s.msgText.WriteString(refusal)
+		if err := s.send("response.refusal.delta", object{
+			"item_id":       s.msgItemID,
+			"output_index":  s.msgOutputIndex,
+			"content_index": 0,
+			"delta":         refusal,
 		}); err != nil {
 			return err
 		}
@@ -815,21 +892,30 @@ func (s *chatResponsesStream) chunk(c object) error {
 			st = &chatResponsesToolState{index: idx, outputIndex: -1}
 			s.tools[idx] = st
 		}
-		if id := text(tc["id"]); id != "" {
-			st.id = id
+		// Keep tool identity stable once published to the client.
+		if !st.streamed {
+			if id := text(tc["id"]); id != "" {
+				st.id = id
+			}
 		}
 		var newArgs string
 		if fn := obj(tc["function"]); fn != nil {
-			if name := text(fn["name"]); name != "" {
-				st.name += name
+			if !st.streamed {
+				if name := text(fn["name"]); name != "" {
+					st.name += name
+				}
 			}
 			if args := text(fn["arguments"]); args != "" {
 				st.args.WriteString(args)
 				newArgs = args
 			}
 		}
-		if !st.streamed && !st.deferred && st.name != "" {
-			if s.isDeferredTool(st.name) {
+		// Wait until arguments begin (or finish) before announcing a tool item
+		// so split name/id preamble settles, and buffer whenever an earlier
+		// tool call (such as a custom tool) has not been emitted yet so output
+		// ordering always matches upstream.
+		if !st.streamed && !st.deferred && st.name != "" && st.args.Len() > 0 {
+			if s.isDeferredTool(st.name) || s.hasEarlierUnstreamedTool(idx) {
 				st.deferred = true
 				continue
 			}
@@ -860,14 +946,12 @@ func (s *chatResponsesStream) chunk(c object) error {
 			if err := s.send("response.output_item.added", object{"output_index": st.outputIndex, "item": item}); err != nil {
 				return err
 			}
-			if st.args.Len() > 0 {
-				if err := s.send("response.function_call_arguments.delta", object{
-					"item_id":      st.itemID,
-					"output_index": st.outputIndex,
-					"delta":        st.args.String(),
-				}); err != nil {
-					return err
-				}
+			if err := s.send("response.function_call_arguments.delta", object{
+				"item_id":      st.itemID,
+				"output_index": st.outputIndex,
+				"delta":        st.args.String(),
+			}); err != nil {
+				return err
 			}
 		} else if st.streamed && newArgs != "" {
 			if err := s.send("response.function_call_arguments.delta", object{
@@ -888,9 +972,13 @@ func (s *chatResponsesStream) finish() error {
 	}
 	status := "completed"
 	var incomplete any
-	if s.finishReason == "length" {
+	switch s.finishReason {
+	case "length":
 		status = "incomplete"
 		incomplete = object{"reason": "max_output_tokens"}
+	case "content_filter":
+		status = "incomplete"
+		incomplete = object{"reason": "content_filter"}
 	}
 	if err := s.closeMessage(status); err != nil {
 		return err
@@ -907,6 +995,28 @@ func (s *chatResponsesStream) finish() error {
 		}
 		item, err := chatToolToResponseItem(st.id, st.name, st.args.String(), s.bridge)
 		if err != nil {
+			if s.finishReason == "length" {
+				// Output limit truncated the tool arguments mid-JSON. Finalize
+				// any already-announced tool as incomplete and omit unannounced
+				// truncated tool calls instead of turning truncation into a failure.
+				if st.streamed {
+					partial := st.args.String()
+					if err := s.send("response.function_call_arguments.done", object{
+						"item_id":      st.itemID,
+						"output_index": st.outputIndex,
+						"arguments":    partial,
+					}); err != nil {
+						return err
+					}
+					incItem := obj(s.output[st.outputIndex])
+					incItem["arguments"] = partial
+					incItem["status"] = "incomplete"
+					if err := s.send("response.output_item.done", object{"output_index": st.outputIndex, "item": incItem}); err != nil {
+						return err
+					}
+				}
+				continue
+			}
 			return err
 		}
 		if st.streamed {
@@ -924,7 +1034,8 @@ func (s *chatResponsesStream) finish() error {
 			}
 		} else {
 			outIdx := len(s.output)
-			if text(item["type"]) == "custom_tool_call" {
+			switch text(item["type"]) {
+			case "custom_tool_call":
 				initial := object{
 					"type":    "custom_tool_call",
 					"id":      item["id"],
@@ -961,8 +1072,45 @@ func (s *chatResponsesStream) finish() error {
 				if err := s.send("response.output_item.done", object{"output_index": outIdx, "item": item}); err != nil {
 					return err
 				}
-			} else {
-				// tool_search_call (or any non-streamed function_call)
+			case "function_call":
+				initial := object{
+					"type":      "function_call",
+					"id":        item["id"],
+					"call_id":   item["call_id"],
+					"name":      item["name"],
+					"arguments": "",
+					"status":    "in_progress",
+				}
+				if item["namespace"] != nil {
+					initial["namespace"] = item["namespace"]
+				}
+				s.output = append(s.output, initial)
+				if err := s.send("response.output_item.added", object{"output_index": outIdx, "item": initial}); err != nil {
+					return err
+				}
+				args := text(item["arguments"])
+				if args != "" {
+					if err := s.send("response.function_call_arguments.delta", object{
+						"item_id":      item["id"],
+						"output_index": outIdx,
+						"delta":        args,
+					}); err != nil {
+						return err
+					}
+				}
+				if err := s.send("response.function_call_arguments.done", object{
+					"item_id":      item["id"],
+					"output_index": outIdx,
+					"arguments":    args,
+				}); err != nil {
+					return err
+				}
+				s.output[outIdx] = item
+				if err := s.send("response.output_item.done", object{"output_index": outIdx, "item": item}); err != nil {
+					return err
+				}
+			default:
+				// tool_search_call
 				s.output = append(s.output, item)
 				if err := s.send("response.output_item.added", object{"output_index": outIdx, "item": item}); err != nil {
 					return err
@@ -974,7 +1122,7 @@ func (s *chatResponsesStream) finish() error {
 		}
 	}
 	if s.reasoningOpaque != "" || s.reasoningText.Len() > 0 {
-		item := chatReasoningResponseItem(s.id, s.reasoningOpaque, s.reasoningText.String())
+		item := chatReasoningResponseItem(s.id, s.upstreamModel, s.reasoningOpaque, s.reasoningText.String())
 		outIdx := len(s.output)
 		s.output = append(s.output, item)
 		if err := s.send("response.output_item.added", object{"output_index": outIdx, "item": item}); err != nil {

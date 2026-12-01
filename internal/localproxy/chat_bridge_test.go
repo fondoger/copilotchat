@@ -149,7 +149,7 @@ func TestMessagesChatReasoningOpaqueRoundTripAndInterleavedTools(t *testing.T) {
 	}, "\n\n")
 
 	w := httptest.NewRecorder()
-	writeChatMessagesResponse(w, response(sse), "github-copilot/gemini-4-neon", true)
+	writeChatMessagesResponse(w, response(sse), "github-copilot/gemini-4-neon", "gemini-4-neon", true)
 	if w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
 	}
@@ -250,7 +250,7 @@ func TestMessagesChatReasoningOpaqueRoundTripAndInterleavedTools(t *testing.T) {
 
 func TestResponsesToChatRequestPreservesOrderCustomToolsAndPrefixCache(t *testing.T) {
 	model := provider.Model{ID: "gemini-4-neon", Endpoint: "/chat/completions", Reasoning: true, ThinkingEfforts: []string{"low", "medium", "high", "xhigh"}}
-	encrypted := encodeChatReasoning(chatResponsesReasoningPrefix, "resp-opaque-42", "thought summary")
+	encrypted := encodeChatReasoning(chatResponsesReasoningPrefix, "gemini-4-neon", "resp-opaque-42", "thought summary")
 	body1, _ := json.Marshal(object{
 		"model":        "github-copilot/gemini-4-neon",
 		"stream":       true,
@@ -334,7 +334,7 @@ func TestResponsesChatStreamCustomToolReasoningAndUsage(t *testing.T) {
 	}, "\n\n")
 
 	w := httptest.NewRecorder()
-	writeChatResponsesResponse(w, response(sse), "github-copilot/gemini-4-neon", true, bridge)
+	writeChatResponsesResponse(w, response(sse), "github-copilot/gemini-4-neon", "gemini-4-neon", true, bridge)
 	if w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
 	}
@@ -371,9 +371,13 @@ func TestResponsesChatStreamCustomToolReasoningAndUsage(t *testing.T) {
 		t.Fatalf("custom_tool_call not restored: %v", ctc)
 	}
 	rs := obj(output[2])
-	opaque, _, ok, err := decodeChatReasoning(chatResponsesReasoningPrefix, text(rs["encrypted_content"]))
+	opaque, _, ok, err := decodeChatReasoning(chatResponsesReasoningPrefix, "gemini-4-neon", text(rs["encrypted_content"]))
 	if text(rs["type"]) != "reasoning" || err != nil || !ok || opaque != "resp-sig-99" {
 		t.Fatalf("reasoning encrypted_content not round-trippable: %v (err=%v)", rs, err)
+	}
+	// Switching to a different Chat-only model must ignore the previous model's reasoning state.
+	if foreignOpaque, _, foreignOK, foreignErr := decodeChatReasoning(chatResponsesReasoningPrefix, "other-chat-model", text(rs["encrypted_content"])); foreignErr != nil || foreignOK || foreignOpaque != "" {
+		t.Fatalf("foreign model unexpectedly decoded reasoning state: ok=%v opaque=%q err=%v", foreignOK, foreignOpaque, foreignErr)
 	}
 
 	// Replay completed["output"] (where reasoning follows custom_tool_call) back into
@@ -399,12 +403,12 @@ func TestChatBridgeRejectsTruncatedStreamsAndPDFs(t *testing.T) {
 	// Truncated SSE stream without [DONE] or finish_reason must fail cleanly.
 	trunc := "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n"
 	wm := httptest.NewRecorder()
-	writeChatMessagesResponse(wm, response(trunc), "github-copilot/gemini-4-neon", true)
+	writeChatMessagesResponse(wm, response(trunc), "github-copilot/gemini-4-neon", "gemini-4-neon", true)
 	if !strings.Contains(wm.Body.String(), "event: error") {
 		t.Fatalf("truncated messages stream did not emit error: %s", wm.Body.String())
 	}
 	wr := httptest.NewRecorder()
-	writeChatResponsesResponse(wr, response(trunc), "github-copilot/gemini-4-neon", true, nil)
+	writeChatResponsesResponse(wr, response(trunc), "github-copilot/gemini-4-neon", "gemini-4-neon", true, nil)
 	if !strings.Contains(wr.Body.String(), "event: error") {
 		t.Fatalf("truncated responses stream did not emit error: %s", wr.Body.String())
 	}
@@ -477,5 +481,157 @@ func TestServerRoutesMessagesAndResponsesToChatCompletionsAndSetsVisionHeader(t 
 	}
 	if captured[1].Endpoint != "/chat/completions" || !captured[1].Vision {
 		t.Fatalf("responses upstream request wrong path or missing Vision flag: %+v", captured[1])
+	}
+}
+
+func TestNormalizeChatToolSchemaTypeArrayWithAnyOfIsDeterministic(t *testing.T) {
+	input := object{
+		"type": "object",
+		"properties": object{
+			"mode": object{
+				"type":  []any{"string", "null"},
+				"anyOf": []any{object{"enum": []any{"fast", "safe"}}, object{"type": "null"}},
+			},
+		},
+	}
+	var baseline string
+	for i := 0; i < 25; i++ {
+		got := normalizeChatToolSchema(input)
+		raw, err := json.Marshal(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			baseline = string(raw)
+		} else if string(raw) != baseline {
+			t.Fatalf("schema normalization was non-deterministic:\n  1: %s\n  %d: %s", baseline, i+1, raw)
+		}
+		mode := obj(obj(got["properties"])["mode"])
+		if mode["anyOf"] != nil || len(array(mode["allOf"])) != 2 {
+			t.Fatalf("expected type array + anyOf to be preserved under allOf, got: %s", raw)
+		}
+	}
+}
+
+func TestResponsesChatStreamPreservesOrderAfterCustomToolAndTextAfterTool(t *testing.T) {
+	bridge := &responsesBridge{custom: map[string]bool{"apply_patch": true}}
+	// Index 0 is a deferred custom tool; index 1 is an ordinary function tool.
+	sseOrder := strings.Join([]string{
+		`data: {"id":"chatcmpl-ord","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c_patch","type":"function","function":{"name":"apply_patch","arguments":"{\"input\":\"diff\"}"}}]}}]}`,
+		`data: {"id":"chatcmpl-ord","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"c_shell","type":"function","function":{"name":"shell","arguments":"{\"cmd\":\"go test\"}"}}]}}]}`,
+		`data: {"id":"chatcmpl-ord","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n\n")
+	w := httptest.NewRecorder()
+	writeChatResponsesResponse(w, response(sseOrder), "github-copilot/gemini-4-neon", "gemini-4-neon", true, bridge)
+	var completed object
+	for _, frame := range strings.Split(strings.TrimSpace(w.Body.String()), "\n\n") {
+		for _, line := range strings.Split(frame, "\n") {
+			if strings.HasPrefix(line, "data: ") {
+				e := parsed(t, strings.TrimPrefix(line, "data: "))
+				if text(e["type"]) == "response.completed" {
+					completed = obj(e["response"])
+				}
+			}
+		}
+	}
+	output := array(completed["output"])
+	if len(output) != 2 || text(obj(output[0])["name"]) != "apply_patch" || text(obj(output[1])["name"]) != "shell" {
+		t.Fatalf("tool order was reversed: %v", output)
+	}
+
+	// Text A -> tool call -> text B must emit two distinct message items in output.
+	sseInterleaved := strings.Join([]string{
+		`data: {"id":"chatcmpl-ab","choices":[{"index":0,"delta":{"role":"assistant","content":"Part A"}}]}`,
+		`data: {"id":"chatcmpl-ab","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c_read","type":"function","function":{"name":"read_"}},{"index":0,"type":"function","function":{"name":"file"}}]}}]}`,
+		`data: {"id":"chatcmpl-ab","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function","function":{"arguments":"{\"p\":\"a.go\"}"}}]}}]}`,
+		`data: {"id":"chatcmpl-ab","choices":[{"index":0,"delta":{"content":"Part B"},"finish_reason":"tool_calls"}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n\n")
+	w2 := httptest.NewRecorder()
+	writeChatResponsesResponse(w2, response(sseInterleaved), "github-copilot/gemini-4-neon", "gemini-4-neon", true, nil)
+	var completed2 object
+	for _, frame := range strings.Split(strings.TrimSpace(w2.Body.String()), "\n\n") {
+		for _, line := range strings.Split(frame, "\n") {
+			if strings.HasPrefix(line, "data: ") {
+				e := parsed(t, strings.TrimPrefix(line, "data: "))
+				if text(e["type"]) == "response.completed" {
+					completed2 = obj(e["response"])
+				}
+			}
+		}
+	}
+	out2 := array(completed2["output"])
+	if len(out2) != 3 {
+		t.Fatalf("expected [msg A, tool read_file, msg B], got %d: %v", len(out2), out2)
+	}
+	if text(obj(array(obj(out2[0])["content"])[0])["text"]) != "Part A" ||
+		text(obj(out2[1])["name"]) != "read_file" ||
+		text(obj(array(obj(out2[2])["content"])[0])["text"]) != "Part B" {
+		t.Fatalf("unexpected interleaved output items: %v", out2)
+	}
+}
+
+func TestChatBridgeTruncatedToolOnLengthAndContentFilterRefusal(t *testing.T) {
+	// 1. finish_reason=length mid-tool-JSON must emit response.incomplete, not response.failed / 502.
+	bridge := &responsesBridge{custom: map[string]bool{"apply_patch": true}}
+	sseLen := strings.Join([]string{
+		`data: {"id":"chatcmpl-len","choices":[{"index":0,"delta":{"role":"assistant","content":"Starting patch"}}]}`,
+		`data: {"id":"chatcmpl-len","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c_p","type":"function","function":{"name":"apply_patch","arguments":"{\"input\":\"*** Begin"}}]}}]}`,
+		`data: {"id":"chatcmpl-len","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n\n")
+	wLen := httptest.NewRecorder()
+	writeChatResponsesResponse(wLen, response(sseLen), "github-copilot/gemini-4-neon", "gemini-4-neon", true, bridge)
+	var incResp object
+	for _, frame := range strings.Split(strings.TrimSpace(wLen.Body.String()), "\n\n") {
+		for _, line := range strings.Split(frame, "\n") {
+			if strings.HasPrefix(line, "data: ") {
+				e := parsed(t, strings.TrimPrefix(line, "data: "))
+				if text(e["type"]) == "response.incomplete" {
+					incResp = obj(e["response"])
+				}
+			}
+		}
+	}
+	if incResp == nil || text(obj(incResp["incomplete_details"])["reason"]) != "max_output_tokens" || len(array(incResp["output"])) != 1 {
+		t.Fatalf("length-truncated tool call did not produce clean response.incomplete: %s", wLen.Body.String())
+	}
+
+	// 2. content_filter + explicit refusal field in Responses and Messages streams.
+	sseRef := strings.Join([]string{
+		`data: {"id":"chatcmpl-ref","choices":[{"index":0,"delta":{"role":"assistant","refusal":"Cannot assist."}}]}`,
+		`data: {"id":"chatcmpl-ref","choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n\n")
+	wRefR := httptest.NewRecorder()
+	writeChatResponsesResponse(wRefR, response(sseRef), "github-copilot/gemini-4-neon", "gemini-4-neon", true, nil)
+	var refResp object
+	for _, frame := range strings.Split(strings.TrimSpace(wRefR.Body.String()), "\n\n") {
+		for _, line := range strings.Split(frame, "\n") {
+			if strings.HasPrefix(line, "data: ") {
+				e := parsed(t, strings.TrimPrefix(line, "data: "))
+				if text(e["type"]) == "response.incomplete" {
+					refResp = obj(e["response"])
+				}
+			}
+		}
+	}
+	if refResp == nil || text(obj(refResp["incomplete_details"])["reason"]) != "content_filter" {
+		t.Fatalf("content_filter did not produce response.incomplete: %s", wRefR.Body.String())
+	}
+	refPart := obj(array(obj(array(refResp["output"])[0])["content"])[0])
+	if text(refPart["type"]) != "refusal" || text(refPart["refusal"]) != "Cannot assist." {
+		t.Fatalf("refusal content lost in Responses stream: %v", refResp)
+	}
+
+	wRefM := httptest.NewRecorder()
+	writeChatMessagesResponse(wRefM, response(sseRef), "github-copilot/gemini-4-neon", "gemini-4-neon", true)
+	if !strings.Contains(wRefM.Body.String(), "Cannot assist.") || !strings.Contains(wRefM.Body.String(), `"stop_reason":"refusal"`) {
+		t.Fatalf("refusal lost in Messages stream: %s", wRefM.Body.String())
 	}
 }

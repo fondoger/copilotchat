@@ -167,7 +167,7 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, err
 						},
 					})
 				case "thinking", "redacted_thinking":
-					opaque, rtext, matched, err := decodeChatReasoning(chatMessagesReasoningPrefix, text(block["signature"]))
+					opaque, rtext, matched, err := decodeChatReasoning(chatMessagesReasoningPrefix, model.ID, text(block["signature"]))
 					if err != nil {
 						return nil, false, err
 					}
@@ -404,7 +404,7 @@ func chatToolResultContent(block object) (any, error) {
 	return chatTextOrParts(parts), nil
 }
 
-func chatFinishToStopReason(finishReason string, hasTools bool) string {
+func chatFinishToStopReason(finishReason string, hasTools, hasRefusal bool) string {
 	switch finishReason {
 	case "length":
 		return "max_tokens"
@@ -416,10 +416,13 @@ func chatFinishToStopReason(finishReason string, hasTools bool) string {
 	if hasTools {
 		return "tool_use"
 	}
+	if hasRefusal {
+		return "refusal"
+	}
 	return "end_turn"
 }
 
-func chatCompletionToMessage(completion object, model string) (object, error) {
+func chatCompletionToMessage(completion object, model, upstreamModel string) (object, error) {
 	if err := chatStreamError(completion); err != nil {
 		return nil, err
 	}
@@ -432,6 +435,10 @@ func chatCompletionToMessage(completion object, model string) (object, error) {
 	if msg == nil {
 		return nil, errors.New("Chat Completions choice has no message")
 	}
+	if upstreamModel == "" {
+		upstreamModel = model
+	}
+	finishReason := text(choice["finish_reason"])
 	content := []any{}
 	opaque := text(msg["reasoning_opaque"])
 	rtext := text(msg["reasoning_text"])
@@ -439,11 +446,16 @@ func chatCompletionToMessage(completion object, model string) (object, error) {
 		content = append(content, object{
 			"type":      "thinking",
 			"thinking":  rtext,
-			"signature": encodeChatReasoning(chatMessagesReasoningPrefix, opaque, rtext),
+			"signature": encodeChatReasoning(chatMessagesReasoningPrefix, upstreamModel, opaque, rtext),
 		})
 	}
 	if s := text(msg["content"]); s != "" {
 		content = append(content, object{"type": "text", "text": s})
+	}
+	hasRefusal := false
+	if r := text(msg["refusal"]); r != "" {
+		hasRefusal = true
+		content = append(content, object{"type": "text", "text": r})
 	}
 	hasTools := false
 	for _, v := range array(msg["tool_calls"]) {
@@ -454,6 +466,9 @@ func chatCompletionToMessage(completion object, model string) (object, error) {
 			id = "toolu_" + provider.RequestID()
 		}
 		if name == "" {
+			if finishReason == "length" {
+				continue
+			}
 			return nil, errors.New("Chat Completions tool call is missing its name")
 		}
 		rawArgs := text(fn["arguments"])
@@ -462,6 +477,9 @@ func chatCompletionToMessage(completion object, model string) (object, error) {
 		}
 		input, err := decodeObject([]byte(rawArgs))
 		if err != nil {
+			if finishReason == "length" {
+				continue
+			}
 			return nil, fmt.Errorf("Chat Completions returned invalid tool arguments: %w", err)
 		}
 		content = append(content, object{"type": "tool_use", "id": id, "name": name, "input": input})
@@ -477,13 +495,13 @@ func chatCompletionToMessage(completion object, model string) (object, error) {
 		"role":          "assistant",
 		"model":         model,
 		"content":       content,
-		"stop_reason":   chatFinishToStopReason(text(choice["finish_reason"]), hasTools),
+		"stop_reason":   chatFinishToStopReason(finishReason, hasTools, hasRefusal),
 		"stop_sequence": nil,
 		"usage":         chatToMessagesUsage(obj(completion["usage"])),
 	}, nil
 }
 
-func writeChatMessagesResponse(w http.ResponseWriter, response *http.Response, model string, stream bool) {
+func writeChatMessagesResponse(w http.ResponseWriter, response *http.Response, model, upstreamModel string, stream bool) {
 	w.Header().Set("Cache-Control", "no-store")
 	if response.StatusCode >= 400 {
 		data, _ := io.ReadAll(io.LimitReader(response.Body, MaxBody))
@@ -497,7 +515,7 @@ func writeChatMessagesResponse(w http.ResponseWriter, response *http.Response, m
 	}
 	if strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream") {
 		if stream {
-			s := newChatMessagesStream(w, model)
+			s := newChatMessagesStream(w, model, upstreamModel)
 			done, err := readChatEvents(response.Body, s.chunk)
 			if err != nil {
 				s.fail(err)
@@ -523,7 +541,7 @@ func writeChatMessagesResponse(w http.ResponseWriter, response *http.Response, m
 			apiError(w, 502, "Chat Completions stream ended unexpectedly")
 			return
 		}
-		writeChatMessageJSON(w, acc.completion(), model, false)
+		writeChatMessageJSON(w, acc.completion(), model, upstreamModel, false)
 		return
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, MaxBody+1))
@@ -536,11 +554,11 @@ func writeChatMessagesResponse(w http.ResponseWriter, response *http.Response, m
 		apiError(w, 502, "Provider returned invalid Chat Completions JSON")
 		return
 	}
-	writeChatMessageJSON(w, parsed, model, stream)
+	writeChatMessageJSON(w, parsed, model, upstreamModel, stream)
 }
 
-func writeChatMessageJSON(w http.ResponseWriter, completion object, model string, stream bool) {
-	message, err := chatCompletionToMessage(completion, model)
+func writeChatMessageJSON(w http.ResponseWriter, completion object, model, upstreamModel string, stream bool) {
+	message, err := chatCompletionToMessage(completion, model, upstreamModel)
 	if err != nil {
 		apiError(w, 502, err.Error())
 		return
@@ -550,7 +568,7 @@ func writeChatMessageJSON(w http.ResponseWriter, completion object, model string
 		_ = json.NewEncoder(w).Encode(message)
 		return
 	}
-	s := newChatMessagesStream(w, model)
+	s := newChatMessagesStream(w, model, upstreamModel)
 	if err := s.emitCompleteMessage(message); err != nil {
 		s.fail(err)
 	}
@@ -570,6 +588,7 @@ type chatAccumulator struct {
 	seenChunk       bool
 	finishReason    string
 	content         strings.Builder
+	refusal         strings.Builder
 	reasoningText   strings.Builder
 	reasoningOpaque string
 	toolCalls       map[int]*chatToolAccum
@@ -605,6 +624,9 @@ func (a *chatAccumulator) chunk(c object) error {
 	}
 	if s := text(delta["content"]); s != "" {
 		a.content.WriteString(s)
+	}
+	if s := text(delta["refusal"]); s != "" {
+		a.refusal.WriteString(s)
 	}
 	if s := text(delta["reasoning_text"]); s != "" {
 		a.reasoningText.WriteString(s)
@@ -655,6 +677,9 @@ func (a *chatAccumulator) completion() object {
 	} else {
 		msg["content"] = nil
 	}
+	if a.refusal.Len() > 0 {
+		msg["refusal"] = a.refusal.String()
+	}
 	if a.reasoningText.Len() > 0 {
 		msg["reasoning_text"] = a.reasoningText.String()
 	}
@@ -689,6 +714,7 @@ func (a *chatAccumulator) completion() object {
 type chatMessagesStream struct {
 	w                 http.ResponseWriter
 	model             string
+	upstreamModel     string
 	id                string
 	seenChunk         bool
 	started, finished bool
@@ -698,14 +724,18 @@ type chatMessagesStream struct {
 	textBlock         *messageBlock
 	tools             map[int]*chatToolAccum
 	finishReason      string
+	hasRefusal        bool
 	usage             object
 	reasoningText     strings.Builder
 	reasoningOpaque   string
 	signatureEmitted  bool
 }
 
-func newChatMessagesStream(w http.ResponseWriter, model string) *chatMessagesStream {
-	return &chatMessagesStream{w: w, model: model, tools: map[int]*chatToolAccum{}}
+func newChatMessagesStream(w http.ResponseWriter, model, upstreamModel string) *chatMessagesStream {
+	if upstreamModel == "" {
+		upstreamModel = model
+	}
+	return &chatMessagesStream{w: w, model: model, upstreamModel: upstreamModel, tools: map[int]*chatToolAccum{}}
 }
 
 func (s *chatMessagesStream) send(kind string, value object) error {
@@ -748,7 +778,7 @@ func (s *chatMessagesStream) closeActive() error {
 	// If closing the thinking block and we already received reasoning_opaque,
 	// attach the signature right before closing it.
 	if s.active == s.thinkingBlock && !s.signatureEmitted && (s.reasoningOpaque != "" || s.reasoningText.Len() > 0) {
-		sig := encodeChatReasoning(chatMessagesReasoningPrefix, s.reasoningOpaque, s.reasoningText.String())
+		sig := encodeChatReasoning(chatMessagesReasoningPrefix, s.upstreamModel, s.reasoningOpaque, s.reasoningText.String())
 		if err := s.send("content_block_delta", object{
 			"index": s.active.index,
 			"delta": object{"type": "signature_delta", "signature": sig},
@@ -870,6 +900,19 @@ func (s *chatMessagesStream) chunk(c object) error {
 			return err
 		}
 	}
+	if refusal := text(delta["refusal"]); refusal != "" {
+		s.hasRefusal = true
+		if s.textBlock == nil || s.textBlock.stopped {
+			b, err := s.openBlock("text", object{"type": "text", "text": ""})
+			if err != nil {
+				return err
+			}
+			s.textBlock = b
+		}
+		if err := s.delta(s.textBlock, refusal); err != nil {
+			return err
+		}
+	}
 	for _, v := range array(delta["tool_calls"]) {
 		tc := obj(v)
 		idx := number(tc["index"])
@@ -878,18 +921,27 @@ func (s *chatMessagesStream) chunk(c object) error {
 			acc = &chatToolAccum{index: idx}
 			s.tools[idx] = acc
 		}
-		if id := text(tc["id"]); id != "" {
-			acc.id = id
+		// Keep tool identity stable once published to the client.
+		if !acc.started {
+			if id := text(tc["id"]); id != "" {
+				acc.id = id
+			}
 		}
+		var newArgs string
 		if fn := obj(tc["function"]); fn != nil {
-			if name := text(fn["name"]); name != "" {
-				acc.name += name
+			if !acc.started {
+				if name := text(fn["name"]); name != "" {
+					acc.name += name
+				}
 			}
 			if args := text(fn["arguments"]); args != "" {
 				acc.args.WriteString(args)
+				newArgs = args
 			}
 		}
-		if !acc.started && acc.name != "" {
+		// Wait until arguments begin (or finish) before announcing a tool_use
+		// block so split name/id preamble chunks complete before publication.
+		if !acc.started && acc.name != "" && acc.args.Len() > 0 {
 			if acc.id == "" {
 				acc.id = "toolu_" + provider.RequestID()
 			}
@@ -899,18 +951,12 @@ func (s *chatMessagesStream) chunk(c object) error {
 			}
 			acc.started = true
 			acc.block = b
-			if acc.args.Len() > 0 {
-				if err := s.delta(b, acc.args.String()); err != nil {
-					return err
-				}
+			if err := s.delta(b, acc.args.String()); err != nil {
+				return err
 			}
-		} else if acc.started && acc.block != nil && !acc.block.stopped {
-			if fn := obj(tc["function"]); fn != nil {
-				if args := text(fn["arguments"]); args != "" {
-					if err := s.delta(acc.block, args); err != nil {
-						return err
-					}
-				}
+		} else if acc.started && acc.block != nil && !acc.block.stopped && newArgs != "" {
+			if err := s.delta(acc.block, newArgs); err != nil {
+				return err
 			}
 		}
 	}
@@ -931,11 +977,13 @@ func (s *chatMessagesStream) finish() error {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
+	hasTools := false
 	for _, k := range keys {
 		acc := s.tools[k]
 		if acc.name == "" {
 			continue
 		}
+		hasTools = true
 		if !acc.started {
 			if acc.id == "" {
 				acc.id = "toolu_" + provider.RequestID()
@@ -974,7 +1022,7 @@ func (s *chatMessagesStream) finish() error {
 		if err != nil {
 			return err
 		}
-		sig := encodeChatReasoning(chatMessagesReasoningPrefix, s.reasoningOpaque, s.reasoningText.String())
+		sig := encodeChatReasoning(chatMessagesReasoningPrefix, s.upstreamModel, s.reasoningOpaque, s.reasoningText.String())
 		if err := s.send("content_block_delta", object{
 			"index": b.index,
 			"delta": object{"type": "signature_delta", "signature": sig},
@@ -987,7 +1035,7 @@ func (s *chatMessagesStream) finish() error {
 		}
 	}
 	if err := s.send("message_delta", object{
-		"delta": object{"stop_reason": chatFinishToStopReason(s.finishReason, len(s.tools) > 0), "stop_sequence": nil},
+		"delta": object{"stop_reason": chatFinishToStopReason(s.finishReason, hasTools, s.hasRefusal), "stop_sequence": nil},
 		"usage": chatToMessagesUsage(s.usage),
 	}); err != nil {
 		return err
