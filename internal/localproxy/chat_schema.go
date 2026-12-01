@@ -60,6 +60,14 @@ func normalizeChatToolSchema(schema any) object {
 	return out
 }
 
+func normalizeSchemaList(list []any) []any {
+	out := make([]any, len(list))
+	for i, elem := range list {
+		out[i] = normalizeSchemaNode(elem)
+	}
+	return out
+}
+
 func normalizeSchemaNode(v any) object {
 	if _, isBool := v.(bool); isBool {
 		return object{}
@@ -96,21 +104,13 @@ func normalizeSchemaNode(v any) object {
 		case "items":
 			if list := array(val); list != nil {
 				// Draft-07 tuple items array -> Draft 2020-12 prefixItems.
-				prefix := make([]any, 0, len(list))
-				for _, elem := range list {
-					prefix = append(prefix, normalizeSchemaNode(elem))
-				}
-				dst["prefixItems"] = prefix
+				dst["prefixItems"] = normalizeSchemaList(list)
 			} else if val != nil {
 				dst[k] = normalizeSchemaNode(val)
 			}
 		case "prefixItems", "anyOf", "oneOf", "allOf":
 			if list := array(val); list != nil {
-				copied := make([]any, 0, len(list))
-				for _, elem := range list {
-					copied = append(copied, normalizeSchemaNode(elem))
-				}
-				dst[k] = copied
+				dst[k] = normalizeSchemaList(list)
 			}
 		case "not":
 			if val != nil {
@@ -149,16 +149,12 @@ func normalizeSchemaNode(v any) object {
 		}
 	}
 	// Draft-04 boolean exclusiveMinimum/exclusiveMaximum -> Draft-07+ numeric form.
-	if b, ok := src["exclusiveMinimum"].(bool); ok && b {
-		if minVal, exists := dst["minimum"]; exists {
-			dst["exclusiveMinimum"] = minVal
-			delete(dst, "minimum")
-		}
-	}
-	if b, ok := src["exclusiveMaximum"].(bool); ok && b {
-		if maxVal, exists := dst["maximum"]; exists {
-			dst["exclusiveMaximum"] = maxVal
-			delete(dst, "maximum")
+	for _, pair := range [][2]string{{"exclusiveMinimum", "minimum"}, {"exclusiveMaximum", "maximum"}} {
+		if b, ok := src[pair[0]].(bool); ok && b {
+			if bound, exists := dst[pair[1]]; exists {
+				dst[pair[0]] = bound
+				delete(dst, pair[1])
+			}
 		}
 	}
 	// Gemini rejects any required field that is not declared in properties.

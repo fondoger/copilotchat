@@ -301,19 +301,36 @@ func (s *Store) Save(state State) error {
 	return writeSnapshot(s.dir, s.path, data)
 }
 
+func (s *Store) hashedSubpath(subdir, id string) string {
+	return filepath.Join(s.dir, subdir, fmt.Sprintf("%x.json", sha256.Sum256([]byte(id))))
+}
+
 // AgentCatalogPath is stable across profile renames and safe for arbitrary IDs.
 func (s *Store) AgentCatalogPath(profileID string) string {
-	return filepath.Join(s.dir, "agent-catalogs", fmt.Sprintf("%x.json", sha256.Sum256([]byte(profileID))))
+	return s.hashedSubpath("agent-catalogs", profileID)
 }
 
 func (s *Store) SaveAgentCatalog(profileID string, data []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	path := s.AgentCatalogPath(profileID)
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	return saveSnapshotFile(s.AgentCatalogPath(profileID), data)
+}
+
+func saveSnapshotFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	return writeSnapshot(filepath.Dir(path), path, data)
+	return writeSnapshot(dir, path, data)
+}
+
+func firstEnabledProviderID(providers []Provider) string {
+	for _, p := range providers {
+		if !p.Disabled {
+			return p.ID
+		}
+	}
+	return ""
 }
 
 func writeSnapshot(dir, path string, data []byte) error {
@@ -358,13 +375,8 @@ func normalize(state *State) {
 		// means the user removed every provider and must stay empty.
 		state.Settings.Providers = []Provider{}
 	}
-	if state.Settings.ActiveProviderID == "" && len(state.Settings.Providers) > 0 {
-		for _, p := range state.Settings.Providers {
-			if !p.Disabled {
-				state.Settings.ActiveProviderID = p.ID
-				break
-			}
-		}
+	if state.Settings.ActiveProviderID == "" {
+		state.Settings.ActiveProviderID = firstEnabledProviderID(state.Settings.Providers)
 	}
 	for i := range state.Conversations {
 		if state.Conversations[i].ProviderID == "" {
@@ -457,13 +469,7 @@ func validateProviders(state *State) error {
 		}
 	}
 	if !seen[state.Settings.ActiveProviderID] {
-		state.Settings.ActiveProviderID = ""
-		for _, p := range state.Settings.Providers {
-			if !p.Disabled {
-				state.Settings.ActiveProviderID = p.ID
-				break
-			}
-		}
+		state.Settings.ActiveProviderID = firstEnabledProviderID(state.Settings.Providers)
 	}
 	if len(state.Settings.Providers) == 0 {
 		state.Settings.Model, state.Settings.ReasoningEffort = "", ""

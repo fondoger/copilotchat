@@ -12,27 +12,8 @@ import (
 )
 
 func responsesToChatRequest(body []byte, model provider.Model) ([]byte, bool, *responsesBridge, error) {
-	src, err := decodeObject(body)
-	if err != nil {
-		return nil, false, nil, err
-	}
-	stream, _ := src["stream"].(bool)
-	bridge := &responsesBridge{custom: map[string]bool{}}
 	fail := func(err error) ([]byte, bool, *responsesBridge, error) { return nil, false, nil, err }
-
-	if err := validateResponsesUnsupported(src, "Chat Completions bridge"); err != nil {
-		return fail(err)
-	}
-	cache, err := newBridgeCache(src, false)
-	if err != nil {
-		return fail(err)
-	}
-	if err := cache.validateResponses(src); err != nil {
-		return fail(err)
-	}
-	// Lower Codex client tool_search, namespaces, and defer_loading into plain
-	// function tools and standard call/output items.
-	bridge.tools, err = normalizeResponsesTools(src, toolSearchOptions{})
+	src, stream, _, bridge, err := prepareResponsesRequest(body, "Chat Completions bridge", toolSearchOptions{})
 	if err != nil {
 		return fail(err)
 	}
@@ -51,13 +32,7 @@ func responsesToChatRequest(body []byte, model provider.Model) ([]byte, bool, *r
 		}
 		dst["max_tokens"] = budget
 	}
-	if !model.Reasoning && len(model.ThinkingEfforts) == 0 {
-		for _, key := range []string{"temperature", "top_p"} {
-			if src[key] != nil {
-				dst[key] = src[key]
-			}
-		}
-	}
+	copyNonReasoningSampling(dst, src, model)
 	if format := obj(obj(src["text"])["format"]); format != nil && text(format["type"]) != "text" {
 		if text(format["type"]) != "json_schema" {
 			return fail(errors.New("model does not support this structured output format"))
@@ -89,37 +64,11 @@ func responsesToChatRequest(body []byte, model provider.Model) ([]byte, bool, *r
 	names := map[string]bool{}
 	for _, v := range array(src["tools"]) {
 		tool := obj(v)
-		kind, name := text(tool["type"]), text(tool["name"])
-		switch kind {
+		switch kind := text(tool["type"]); kind {
 		case "function", "custom":
-			if name == "" {
-				return fail(errors.New("tool needs a name"))
-			}
-			fn := object{"name": name}
-			if desc := text(tool["description"]); desc != "" {
-				fn["description"] = desc
-			}
-			if tool["strict"] == true {
-				if !model.StructuredOutputs {
-					return fail(errors.New("model does not advertise strict tool schemas"))
-				}
-				fn["strict"] = true
-			}
-			if kind == "function" {
-				if obj(tool["parameters"]) == nil {
-					return fail(errors.New("function parameters must be a JSON schema object"))
-				}
-				fn["parameters"] = normalizeChatToolSchema(tool["parameters"])
-			} else {
-				bridge.custom[name] = true
-				schema, desc, err := customToolSchemaAndDescription(tool)
-				if err != nil {
-					return fail(err)
-				}
-				fn["parameters"] = schema
-				if desc != "" {
-					fn["description"] = desc
-				}
+			name, fn, err := mapResponsesFunctionOrCustomTool(tool, model, bridge, "parameters", true)
+			if err != nil {
+				return fail(err)
 			}
 			if names[name] {
 				return fail(fmt.Errorf("duplicate or conflicting tool name %q", name))
@@ -168,12 +117,9 @@ func responsesToChatRequest(body []byte, model provider.Model) ([]byte, bool, *r
 		}
 	}
 
-	input := array(src["input"])
-	if s, ok := src["input"].(string); ok {
-		input = []any{object{"role": "user", "content": s}}
-	}
-	if input == nil {
-		return fail(errors.New("input must be text or an array"))
+	input, err := responsesInputArray(src)
+	if err != nil {
+		return fail(err)
 	}
 
 	// Consecutive Responses assistant items (reasoning, message, function_call,
@@ -345,6 +291,17 @@ func responsesToChatRequest(body []byte, model provider.Model) ([]byte, bool, *r
 	return data, stream, bridge, err
 }
 
+func extractResponsesTextPart(p object) (string, bool) {
+	switch text(p["type"]) {
+	case "input_text", "output_text", "text":
+		return text(p["text"]), true
+	case "refusal":
+		return text(p["refusal"]), true
+	default:
+		return "", false
+	}
+}
+
 func responsesAssistantText(value any) (string, error) {
 	if s, ok := value.(string); ok {
 		return s, nil
@@ -356,14 +313,11 @@ func responsesAssistantText(value any) (string, error) {
 	var parts []string
 	for _, v := range list {
 		p := obj(v)
-		switch text(p["type"]) {
-		case "input_text", "output_text", "text":
-			parts = append(parts, text(p["text"]))
-		case "refusal":
-			parts = append(parts, text(p["refusal"]))
-		default:
+		s, ok := extractResponsesTextPart(p)
+		if !ok {
 			return "", fmt.Errorf("Responses content %q cannot be converted to Chat Completions text", text(p["type"]))
 		}
+		parts = append(parts, s)
 	}
 	return strings.Join(parts, "\n\n"), nil
 }
@@ -379,20 +333,19 @@ func responsesToChatContent(value any) (any, error) {
 	var parts []object
 	for _, v := range list {
 		p := obj(v)
-		switch text(p["type"]) {
-		case "input_text", "output_text", "text":
-			parts = append(parts, object{"type": "text", "text": text(p["text"])})
-		case "refusal":
-			parts = append(parts, object{"type": "text", "text": text(p["refusal"])})
-		case "input_image":
+		if s, ok := extractResponsesTextPart(p); ok {
+			parts = append(parts, object{"type": "text", "text": s})
+			continue
+		}
+		if text(p["type"]) == "input_image" {
 			u := text(p["image_url"])
 			if u == "" {
 				return nil, errors.New("input_image requires image_url")
 			}
 			parts = append(parts, object{"type": "image_url", "image_url": object{"url": u}})
-		default:
-			return nil, fmt.Errorf("Responses content %q cannot be converted to Chat Completions", text(p["type"]))
+			continue
 		}
+		return nil, fmt.Errorf("Responses content %q cannot be converted to Chat Completions", text(p["type"]))
 	}
 	if len(parts) == 0 {
 		return "", nil
@@ -466,23 +419,11 @@ func chatResponsesStatus(finishReason string) (status string, incomplete any) {
 }
 
 func chatCompletionToResponse(completion object, model, upstreamModel string, bridge *responsesBridge) (object, error) {
-	if err := chatStreamError(completion); err != nil {
+	msg, finish, upstreamModel, err := extractChatChoice(completion, model, upstreamModel)
+	if err != nil {
 		return nil, err
 	}
-	choices := array(completion["choices"])
-	if len(choices) == 0 {
-		return nil, errors.New("Chat Completions reply has no choices")
-	}
-	choice := obj(choices[0])
-	msg := obj(choice["message"])
-	if msg == nil {
-		return nil, errors.New("Chat Completions choice has no message")
-	}
-	if upstreamModel == "" {
-		upstreamModel = model
-	}
 	respID := responsesID(completion)
-	finish := text(choice["finish_reason"])
 	status, incomplete := chatResponsesStatus(finish)
 
 	output := []any{}
@@ -572,48 +513,32 @@ type chatResponsesToolState struct {
 }
 
 type chatResponsesStream struct {
-	w               http.ResponseWriter
-	model           string
-	upstreamModel   string
-	bridge          *responsesBridge
-	id              string
-	seenChunk       bool
-	started         bool
-	sequence        int
-	output          []any
-	msgAdded        bool
-	msgClosed       bool
-	msgIsRefusal    bool
-	msgSeq          int
-	msgOutputIndex  int
-	msgItemID       string
-	msgText         strings.Builder
-	tools           map[int]*chatResponsesToolState
-	finishReason    string
-	usage           object
-	reasoningText   strings.Builder
-	reasoningOpaque string
+	responsesEmitter
+	chatStreamMeta
+	upstreamModel  string
+	bridge         *responsesBridge
+	output         []any
+	msgAdded       bool
+	msgClosed      bool
+	msgIsRefusal   bool
+	msgSeq         int
+	msgOutputIndex int
+	msgItemID      string
+	msgText        strings.Builder
+	tools          map[int]*chatResponsesToolState
 }
 
 func newChatResponsesStream(w http.ResponseWriter, model, upstreamModel string, bridge *responsesBridge) *chatResponsesStream {
 	if upstreamModel == "" {
 		upstreamModel = model
 	}
-	return &chatResponsesStream{w: w, model: model, upstreamModel: upstreamModel, bridge: bridge, output: []any{}, tools: map[int]*chatResponsesToolState{}}
-}
-
-func (s *chatResponsesStream) send(kind string, value object) error {
-	value["sequence_number"] = s.sequence
-	s.sequence++
-	return writeSSEEvent(s.w, kind, value)
-}
-
-func (s *chatResponsesStream) endedUnexpectedly(done bool) bool {
-	return !s.seenChunk || (!done && s.finishReason == "")
-}
-
-func (s *chatResponsesStream) snapshot(status string) object {
-	return responseSnapshot(s.id, s.model, status)
+	return &chatResponsesStream{
+		responsesEmitter: responsesEmitter{w: w, model: model, streaming: true},
+		upstreamModel:    upstreamModel,
+		bridge:           bridge,
+		output:           []any{},
+		tools:            map[int]*chatResponsesToolState{},
+	}
 }
 
 func (s *chatResponsesStream) ensureStarted() error {
@@ -621,15 +546,15 @@ func (s *chatResponsesStream) ensureStarted() error {
 		return nil
 	}
 	s.started = true
-	if s.id == "" {
-		s.id = "resp_" + provider.RequestID()
-	} else if !strings.HasPrefix(s.id, "resp_") {
-		s.id = "resp_" + s.id
+	if s.responsesEmitter.id == "" {
+		s.responsesEmitter.id = s.chatStreamMeta.id
 	}
-	if err := s.send("response.created", object{"response": s.snapshot("in_progress")}); err != nil {
-		return err
+	if s.responsesEmitter.id == "" {
+		s.responsesEmitter.id = "resp_" + provider.RequestID()
+	} else if !strings.HasPrefix(s.responsesEmitter.id, "resp_") {
+		s.responsesEmitter.id = "resp_" + s.responsesEmitter.id
 	}
-	return s.send("response.in_progress", object{"response": s.snapshot("in_progress")})
+	return s.emitStart()
 }
 
 func (s *chatResponsesStream) isDeferredTool(name string) bool {
@@ -668,34 +593,18 @@ func (s *chatResponsesStream) openMessage(refusal bool) error {
 	if err := s.ensureStarted(); err != nil {
 		return err
 	}
-	s.msgAdded = true
-	s.msgClosed = false
-	s.msgIsRefusal = refusal
+	s.msgAdded, s.msgClosed, s.msgIsRefusal = true, false, refusal
 	s.msgText.Reset()
 	s.msgOutputIndex = len(s.output)
-	s.msgItemID = fmt.Sprintf("%s_msg_%d", s.id, s.msgSeq)
+	s.msgItemID = fmt.Sprintf("%s_msg_%d", s.responsesEmitter.id, s.msgSeq)
 	s.msgSeq++
-	emptyPart := object{"type": "output_text", "text": "", "annotations": []any{}}
-	if refusal {
-		emptyPart = object{"type": "refusal", "refusal": ""}
-	}
-	item := object{
-		"type":    "message",
-		"id":      s.msgItemID,
-		"role":    "assistant",
-		"status":  "in_progress",
-		"content": []any{emptyPart},
-	}
+	emptyPart := responsesEmptyPart(refusal)
+	item := object{"type": "message", "id": s.msgItemID, "role": "assistant", "status": "in_progress", "content": []any{emptyPart}}
 	s.output = append(s.output, item)
 	if err := s.send("response.output_item.added", object{"output_index": s.msgOutputIndex, "item": item}); err != nil {
 		return err
 	}
-	return s.send("response.content_part.added", object{
-		"item_id":       s.msgItemID,
-		"output_index":  s.msgOutputIndex,
-		"content_index": 0,
-		"part":          emptyPart,
-	})
+	return s.send("response.content_part.added", object{"item_id": s.msgItemID, "output_index": s.msgOutputIndex, "content_index": 0, "part": emptyPart})
 }
 
 func (s *chatResponsesStream) closeMessage(status string) error {
@@ -704,44 +613,14 @@ func (s *chatResponsesStream) closeMessage(status string) error {
 	}
 	s.msgClosed = true
 	full := s.msgText.String()
-	var part object
+	part := object{"type": "output_text", "text": full, "annotations": []any{}}
 	if s.msgIsRefusal {
 		part = object{"type": "refusal", "refusal": full}
-		if err := s.send("response.refusal.done", object{
-			"item_id":       s.msgItemID,
-			"output_index":  s.msgOutputIndex,
-			"content_index": 0,
-			"refusal":       full,
-		}); err != nil {
-			return err
-		}
-	} else {
-		part = object{"type": "output_text", "text": full, "annotations": []any{}}
-		if err := s.send("response.output_text.done", object{
-			"item_id":       s.msgItemID,
-			"output_index":  s.msgOutputIndex,
-			"content_index": 0,
-			"text":          full,
-			"annotations":   []any{},
-		}); err != nil {
-			return err
-		}
 	}
-	if err := s.send("response.content_part.done", object{
-		"item_id":       s.msgItemID,
-		"output_index":  s.msgOutputIndex,
-		"content_index": 0,
-		"part":          part,
-	}); err != nil {
+	if err := s.emitMessagePartClose(s.msgOutputIndex, s.msgItemID, part, ""); err != nil {
 		return err
 	}
-	item := object{
-		"type":    "message",
-		"id":      s.msgItemID,
-		"role":    "assistant",
-		"status":  status,
-		"content": []any{part},
-	}
+	item := object{"type": "message", "id": s.msgItemID, "role": "assistant", "status": status, "content": []any{part}}
 	s.output[s.msgOutputIndex] = item
 	return s.send("response.output_item.done", object{"output_index": s.msgOutputIndex, "item": item})
 }
@@ -755,38 +634,13 @@ func (s *chatResponsesStream) appendMessage(refusal bool, delta string) error {
 	if refusal {
 		event = "response.refusal.delta"
 	}
-	return s.send(event, object{
-		"item_id":       s.msgItemID,
-		"output_index":  s.msgOutputIndex,
-		"content_index": 0,
-		"delta":         delta,
-	})
+	return s.send(event, object{"item_id": s.msgItemID, "output_index": s.msgOutputIndex, "content_index": 0, "delta": delta})
 }
 
 func (s *chatResponsesStream) chunk(c object) error {
-	ch, err := parseChatChunk(c)
-	if err != nil {
+	delta, err := s.applyChunk(c)
+	if err != nil || delta == nil {
 		return err
-	}
-	s.seenChunk = true
-	if ch.id != "" && s.id == "" {
-		s.id = ch.id
-	}
-	if ch.usage != nil {
-		s.usage = ch.usage
-	}
-	if ch.finishReason != "" {
-		s.finishReason = ch.finishReason
-	}
-	delta := ch.delta
-	if delta == nil {
-		return nil
-	}
-	if opaque := text(delta["reasoning_opaque"]); opaque != "" {
-		s.reasoningOpaque = opaque
-	}
-	if rtext := text(delta["reasoning_text"]); rtext != "" {
-		s.reasoningText.WriteString(rtext)
 	}
 	if content := text(delta["content"]); content != "" {
 		if err := s.appendMessage(false, content); err != nil {
@@ -806,24 +660,7 @@ func (s *chatResponsesStream) chunk(c object) error {
 			st = &chatResponsesToolState{index: idx, outputIndex: -1}
 			s.tools[idx] = st
 		}
-		// Keep tool identity stable once published to the client.
-		if !st.streamed {
-			if id := text(tc["id"]); id != "" {
-				st.id = id
-			}
-		}
-		var newArgs string
-		if fn := obj(tc["function"]); fn != nil {
-			if !st.streamed {
-				if name := text(fn["name"]); name != "" {
-					st.name += name
-				}
-			}
-			if args := text(fn["arguments"]); args != "" {
-				st.args.WriteString(args)
-				newArgs = args
-			}
-		}
+		newArgs := applyChatToolDelta(tc, &st.id, &st.name, &st.args, st.streamed)
 		// Wait until arguments begin (or finish) before announcing a tool item
 		// so split name/id preamble settles, and buffer whenever an earlier
 		// tool call (such as a custom tool) has not been emitted yet so output
@@ -845,12 +682,8 @@ func (s *chatResponsesStream) chunk(c object) error {
 			st.itemID = "fc_" + st.id
 			st.outputIndex = len(s.output)
 			item, err := s.bridge.restoreToolItem(object{
-				"type":      "function_call",
-				"id":        st.itemID,
-				"call_id":   st.id,
-				"name":      st.name,
-				"arguments": "",
-				"status":    "in_progress",
+				"type": "function_call", "id": st.itemID, "call_id": st.id,
+				"name": st.name, "arguments": "", "status": "in_progress",
 			})
 			if err != nil {
 				return err
@@ -860,94 +693,16 @@ func (s *chatResponsesStream) chunk(c object) error {
 			if err := s.send("response.output_item.added", object{"output_index": st.outputIndex, "item": item}); err != nil {
 				return err
 			}
-			if err := s.send("response.function_call_arguments.delta", object{
-				"item_id":      st.itemID,
-				"output_index": st.outputIndex,
-				"delta":        st.args.String(),
-			}); err != nil {
+			if err := s.send("response.function_call_arguments.delta", object{"item_id": st.itemID, "output_index": st.outputIndex, "delta": st.args.String()}); err != nil {
 				return err
 			}
 		} else if st.streamed && newArgs != "" {
-			if err := s.send("response.function_call_arguments.delta", object{
-				"item_id":      st.itemID,
-				"output_index": st.outputIndex,
-				"delta":        newArgs,
-			}); err != nil {
+			if err := s.send("response.function_call_arguments.delta", object{"item_id": st.itemID, "output_index": st.outputIndex, "delta": newArgs}); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
-}
-
-func (s *chatResponsesStream) emitToolItem(outIdx int, item object, field, eventPrefix string) error {
-	initial := cloneToolObject(item)
-	initial[field], initial["status"] = "", "in_progress"
-	if err := s.send("response.output_item.added", object{"output_index": outIdx, "item": initial}); err != nil {
-		return err
-	}
-	if val := text(item[field]); val != "" {
-		if err := s.send(eventPrefix+".delta", object{"item_id": item["id"], "output_index": outIdx, "delta": val}); err != nil {
-			return err
-		}
-	}
-	if err := s.send(eventPrefix+".done", object{"item_id": item["id"], "output_index": outIdx, field: text(item[field])}); err != nil {
-		return err
-	}
-	return s.send("response.output_item.done", object{"output_index": outIdx, "item": item})
-}
-
-func (s *chatResponsesStream) emitOutputItem(outIdx int, item object) error {
-	switch text(item["type"]) {
-	case "message":
-		part := obj(array(item["content"])[0])
-		isRefusal := text(part["type"]) == "refusal"
-		empty := object{"type": "output_text", "text": "", "annotations": []any{}}
-		if isRefusal {
-			empty = object{"type": "refusal", "refusal": ""}
-		}
-		initial := object{"type": "message", "id": item["id"], "role": "assistant", "status": "in_progress", "content": []any{empty}}
-		if err := s.send("response.output_item.added", object{"output_index": outIdx, "item": initial}); err != nil {
-			return err
-		}
-		if err := s.send("response.content_part.added", object{"item_id": item["id"], "output_index": outIdx, "content_index": 0, "part": empty}); err != nil {
-			return err
-		}
-		if isRefusal {
-			val := text(part["refusal"])
-			if val != "" {
-				if err := s.send("response.refusal.delta", object{"item_id": item["id"], "output_index": outIdx, "content_index": 0, "delta": val}); err != nil {
-					return err
-				}
-			}
-			if err := s.send("response.refusal.done", object{"item_id": item["id"], "output_index": outIdx, "content_index": 0, "refusal": val}); err != nil {
-				return err
-			}
-		} else {
-			val := text(part["text"])
-			if val != "" {
-				if err := s.send("response.output_text.delta", object{"item_id": item["id"], "output_index": outIdx, "content_index": 0, "delta": val}); err != nil {
-					return err
-				}
-			}
-			if err := s.send("response.output_text.done", object{"item_id": item["id"], "output_index": outIdx, "content_index": 0, "text": val, "annotations": []any{}}); err != nil {
-				return err
-			}
-		}
-		if err := s.send("response.content_part.done", object{"item_id": item["id"], "output_index": outIdx, "content_index": 0, "part": part}); err != nil {
-			return err
-		}
-		return s.send("response.output_item.done", object{"output_index": outIdx, "item": item})
-	case "function_call":
-		return s.emitToolItem(outIdx, item, "arguments", "response.function_call_arguments")
-	case "custom_tool_call":
-		return s.emitToolItem(outIdx, item, "input", "response.custom_tool_call_input")
-	default:
-		if err := s.send("response.output_item.added", object{"output_index": outIdx, "item": item}); err != nil {
-			return err
-		}
-		return s.send("response.output_item.done", object{"output_index": outIdx, "item": item})
-	}
 }
 
 func (s *chatResponsesStream) finish() error {
@@ -966,21 +721,13 @@ func (s *chatResponsesStream) finish() error {
 		item, err := chatToolToResponseItem(st.id, st.name, st.args.String(), s.bridge)
 		if err != nil {
 			if s.finishReason == "length" {
-				// Output limit truncated the tool arguments mid-JSON. Finalize
-				// any already-announced tool as incomplete and omit unannounced
-				// truncated tool calls instead of turning truncation into a failure.
 				if st.streamed {
 					partial := st.args.String()
-					if err := s.send("response.function_call_arguments.done", object{
-						"item_id":      st.itemID,
-						"output_index": st.outputIndex,
-						"arguments":    partial,
-					}); err != nil {
+					if err := s.send("response.function_call_arguments.done", object{"item_id": st.itemID, "output_index": st.outputIndex, "arguments": partial}); err != nil {
 						return err
 					}
 					incItem := obj(s.output[st.outputIndex])
-					incItem["arguments"] = partial
-					incItem["status"] = "incomplete"
+					incItem["arguments"], incItem["status"] = partial, "incomplete"
 					if err := s.send("response.output_item.done", object{"output_index": st.outputIndex, "item": incItem}); err != nil {
 						return err
 					}
@@ -990,11 +737,7 @@ func (s *chatResponsesStream) finish() error {
 			return err
 		}
 		if st.streamed {
-			if err := s.send("response.function_call_arguments.done", object{
-				"item_id":      st.itemID,
-				"output_index": st.outputIndex,
-				"arguments":    text(item["arguments"]),
-			}); err != nil {
+			if err := s.send("response.function_call_arguments.done", object{"item_id": st.itemID, "output_index": st.outputIndex, "arguments": text(item["arguments"])}); err != nil {
 				return err
 			}
 			s.output[st.outputIndex] = item
@@ -1010,7 +753,7 @@ func (s *chatResponsesStream) finish() error {
 		}
 	}
 	if s.reasoningOpaque != "" || s.reasoningText.Len() > 0 {
-		item := chatReasoningResponseItem(s.id, s.upstreamModel, s.reasoningOpaque, s.reasoningText.String())
+		item := chatReasoningResponseItem(s.responsesEmitter.id, s.upstreamModel, s.reasoningOpaque, s.reasoningText.String())
 		outIdx := len(s.output)
 		s.output = append(s.output, item)
 		if err := s.emitOutputItem(outIdx, item); err != nil {
@@ -1018,7 +761,7 @@ func (s *chatResponsesStream) finish() error {
 		}
 	}
 	response := object{
-		"id":                 s.id,
+		"id":                 s.responsesEmitter.id,
 		"object":             "response",
 		"created_at":         0,
 		"model":              s.model,
@@ -1032,7 +775,7 @@ func (s *chatResponsesStream) finish() error {
 }
 
 func (s *chatResponsesStream) emitCompleteResponse(response object) error {
-	s.id = text(response["id"])
+	s.responsesEmitter.id = text(response["id"])
 	if err := s.ensureStarted(); err != nil {
 		return err
 	}

@@ -1,7 +1,6 @@
 package mcp
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -16,7 +15,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/fondoger/copilotchat/internal/sse"
 )
+
+var errSSEMatched = errors.New("matched MCP response")
 
 type httpTransport struct {
 	url      string
@@ -64,11 +67,7 @@ func (t *httpTransport) request(ctx context.Context, method string, params any) 
 	message, err := t.post(ctx, rpcMessage{JSONRPC: "2.0", ID: json.RawMessage(id), Method: method, Params: params}, true)
 	if err != nil {
 		if ctx.Err() != nil && method != "initialize" {
-			go func() {
-				cancelCtx, cancel := context.WithTimeout(context.Background(), time.Second)
-				defer cancel()
-				_ = t.notify(cancelCtx, "notifications/cancelled", map[string]any{"requestId": json.RawMessage(id), "reason": "client request cancelled"})
-			}()
+			sendCancelNotification(t.notify, id)
 		}
 		return nil, err
 	}
@@ -81,12 +80,9 @@ func (t *httpTransport) notify(ctx context.Context, method string, params any) e
 }
 
 func (t *httpTransport) post(ctx context.Context, message rpcMessage, wantResponse bool) (rpcMessage, error) {
-	data, err := json.Marshal(message)
+	data, err := marshalRPCMessage(message)
 	if err != nil {
 		return rpcMessage{}, err
-	}
-	if len(data) > maxMessageBytes {
-		return rpcMessage{}, errors.New("MCP request exceeds 32 MiB")
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(t.lifetime, cancel)
@@ -165,61 +161,36 @@ func (t *httpTransport) post(ctx context.Context, message rpcMessage, wantRespon
 }
 
 func (t *httpTransport) readEventStream(ctx context.Context, reader io.Reader, id json.RawMessage) (rpcMessage, error) {
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 4096), maxMessageBytes)
-	var data strings.Builder
-	consume := func() (rpcMessage, bool, error) {
-		if data.Len() == 0 {
-			return rpcMessage{}, false, nil
+	var matched rpcMessage
+	err := sse.Read(reader, maxMessageBytes, func(_, payload string) error {
+		if strings.TrimSpace(payload) == "" {
+			return nil
 		}
-		payload := data.String()
-		data.Reset()
 		var message rpcMessage
 		if err := json.Unmarshal([]byte(payload), &message); err != nil {
-			return rpcMessage{}, false, fmt.Errorf("decode MCP event: %w", err)
+			return fmt.Errorf("decode MCP event: %w", err)
 		}
 		if message.Method != "" {
-			if len(message.ID) > 0 && string(message.ID) != "null" {
-				reply := rpcMessage{JSONRPC: "2.0", ID: message.ID}
-				if message.Method == "ping" {
-					reply.Result = json.RawMessage(`{}`)
-				} else {
-					reply.Error = &RPCError{Code: -32601, Message: "Client method not supported"}
-				}
-				if _, err := t.post(ctx, reply, false); err != nil {
-					return rpcMessage{}, false, err
-				}
+			if reply, ok := serverRequestReply(message); ok {
+				_, err := t.post(ctx, reply, false)
+				return err
 			}
-			return rpcMessage{}, false, nil
+			return nil
 		}
-		return message, bytes.Equal(message.ID, id), nil
+		if bytes.Equal(message.ID, id) {
+			matched = message
+			return errSSEMatched
+		}
+		return nil
+	})
+	if errors.Is(err, errSSEMatched) {
+		return matched, nil
 	}
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			message, matched, err := consume()
-			if err != nil || matched {
-				return message, err
-			}
-			continue
-		}
-		if strings.HasPrefix(line, "data:") {
-			value := strings.TrimPrefix(line, "data:")
-			value = strings.TrimPrefix(value, " ")
-			if data.Len()+len(value)+1 > maxMessageBytes {
-				return rpcMessage{}, errors.New("MCP event exceeds 32 MiB")
-			}
-			if data.Len() > 0 {
-				data.WriteByte('\n')
-			}
-			data.WriteString(value)
-		}
+	if errors.Is(err, sse.ErrTooLarge) {
+		return rpcMessage{}, errors.New("MCP event exceeds 32 MiB")
 	}
-	if err := scanner.Err(); err != nil {
+	if err != nil {
 		return rpcMessage{}, err
-	}
-	if message, matched, err := consume(); err != nil || matched {
-		return message, err
 	}
 	return rpcMessage{}, errors.New("MCP event stream ended before a matching response")
 }
