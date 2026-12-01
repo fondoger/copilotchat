@@ -46,6 +46,10 @@ func TestLocalAgentConfiguration(t *testing.T) {
 		t.Fatal("Messages model was not exposed through the Responses bridge", config, err)
 	}
 	o.Model.Endpoint = "/chat/completions"
+	if config, err := Generate(o); err != nil || !strings.Contains(config, `wire_api = "responses"`) {
+		t.Fatal("Chat Completions model was not exposed through the Responses bridge", config, err)
+	}
+	o.Model.Endpoint = "/embeddings"
 	if _, err = Generate(o); err == nil {
 		t.Fatal("incompatible model accepted")
 	}
@@ -80,7 +84,11 @@ func TestClaudeDefaultsAreOptionalAndProtocolChecked(t *testing.T) {
 	if err != nil || strings.Contains(text, ClaudeModelVariables[0]) || strings.Contains(text, "ANTHROPIC_MODEL") {
 		t.Fatal("unset variable was not omitted", text, err)
 	}
-	o.ClaudeDefaults[ClaudeModelVariables[1]] = localproxy.Model{Model: provider.Model{ID: "chat-only", Endpoint: "/chat/completions"}}
+	o.ClaudeDefaults[ClaudeModelVariables[1]] = localproxy.Model{Model: provider.Model{ID: "gemini-4-neon", Endpoint: "/chat/completions"}}
+	if _, err := Generate(o); err != nil {
+		t.Fatal("chat completions default rejected", err)
+	}
+	o.ClaudeDefaults[ClaudeModelVariables[1]] = localproxy.Model{Model: provider.Model{ID: "embed-only", Endpoint: "/embeddings"}}
 	if _, err := Generate(o); err == nil {
 		t.Fatal("incompatible default allowed")
 	}
@@ -165,7 +173,7 @@ func TestClaudeClassifierUsesSonnetDefault(t *testing.T) {
 	}
 	if _, err := Generate(Options{
 		Agent: ClaudeCode, BaseURL: localproxy.BaseURL(39321, "claude"), Key: "copilotchat",
-		ClaudeDefaults: map[string]localproxy.Model{"ANTHROPIC_DEFAULT_SONNET_MODEL": {Model: provider.Model{ID: "chat-only", Endpoint: "/chat/completions"}}},
+		ClaudeDefaults: map[string]localproxy.Model{"ANTHROPIC_DEFAULT_SONNET_MODEL": {Model: provider.Model{ID: "embed-only", Endpoint: "/embeddings"}}},
 	}); err == nil {
 		t.Fatal("incompatible classifier allowed")
 	}

@@ -376,7 +376,9 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 		body, _ = json.Marshal(fields)
 	}
 	converted := protocol == "/v1/messages" && !supports(model.Model, "/v1/messages")
+	convertedToChat := converted && !supports(model.Model, "/responses")
 	reverse := endpoint == "/responses" && !supports(model.Model, "/responses")
+	reverseToChat := reverse && !supports(model.Model, "/v1/messages")
 	var bridge *responsesBridge
 	var toolSearch *toolSearchContext
 	var messagesSearch *messagesSearchContext
@@ -386,20 +388,38 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	stream := false
 	if converted && !countTokens {
-		body, stream, messagesSearch, err = convertMessagesRequest(body, model.Model, route.classifier || classifierRequest)
-		if err != nil {
-			apiError(w, 400, err.Error())
-			return
+		if convertedToChat {
+			body, stream, err = messagesToChatRequest(body, model.Model)
+			if err != nil {
+				apiError(w, 400, err.Error())
+				return
+			}
+			endpoint = "/chat/completions"
+		} else {
+			body, stream, messagesSearch, err = convertMessagesRequest(body, model.Model, route.classifier || classifierRequest)
+			if err != nil {
+				apiError(w, 400, err.Error())
+				return
+			}
+			endpoint = "/responses"
 		}
-		endpoint = "/responses"
 	}
 	if reverse {
-		body, stream, bridge, err = responsesToMessages(body, model.Model)
-		if err != nil {
-			apiError(w, 400, err.Error())
-			return
+		if reverseToChat {
+			body, stream, bridge, err = responsesToChatRequest(body, model.Model)
+			if err != nil {
+				apiError(w, 400, err.Error())
+				return
+			}
+			endpoint = "/chat/completions"
+		} else {
+			body, stream, bridge, err = responsesToMessages(body, model.Model)
+			if err != nil {
+				apiError(w, 400, err.Error())
+				return
+			}
+			endpoint = "/v1/messages"
 		}
-		endpoint = "/v1/messages"
 	}
 	if protocol == "/responses" && !reverse {
 		fields, decodeErr := decodeObject(body)
@@ -512,10 +532,18 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if converted {
+		if convertedToChat {
+			writeChatMessagesResponse(w, response, envelope.Model, model.Model.ID, stream)
+			return
+		}
 		writeMessagesResponse(w, response, envelope.Model, stream, messagesSearch)
 		return
 	}
 	if reverse {
+		if reverseToChat {
+			writeChatResponsesResponse(w, response, envelope.Model, model.Model.ID, stream, bridge)
+			return
+		}
 		writeResponsesResponse(w, response, envelope.Model, stream, bridge)
 		return
 	}
@@ -555,12 +583,13 @@ func hasImages(content json.RawMessage) bool {
 	var blocks []struct {
 		Type    string          `json:"type"`
 		Content json.RawMessage `json:"content"`
+		Output  json.RawMessage `json:"output"`
 	}
 	if json.Unmarshal(content, &blocks) != nil {
 		return false
 	}
 	for _, block := range blocks {
-		if block.Type == "image" || block.Type == "image_url" || block.Type == "input_image" || hasImages(block.Content) {
+		if block.Type == "image" || block.Type == "image_url" || block.Type == "input_image" || hasImages(block.Content) || hasImages(block.Output) {
 			return true
 		}
 	}
