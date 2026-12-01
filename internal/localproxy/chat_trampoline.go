@@ -157,6 +157,25 @@ func (t *chatToolTrampoline) forcedToolMessage(targetName string) string {
 	)
 }
 
+// formatErrorSchemaReminder returns a deterministic schema reminder appended to
+// an errored deferred tool_result (is_error: true) so the model can correct
+// arguments without scrolling far back to the original discovery turn. Reading
+// t.expanded[name] guarantees only already-loaded tools are reminded and keeps
+// the rendered message byte-invariant across subsequent turns for prompt caching.
+func (t *chatToolTrampoline) formatErrorSchemaReminder(name string) string {
+	if t == nil || name == "" {
+		return ""
+	}
+	schema := t.expanded[name]
+	if schema == "" {
+		return ""
+	}
+	return fmt.Sprintf(
+		"Reminder for deferred tool %q: verify arguments against its schema and invoke via %q with {\"name\": %q, \"arguments\": { ... }}.\nSchema:\n%s",
+		name, t.name, name, schema,
+	)
+}
+
 func (t *chatToolTrampoline) wrapArguments(targetName string, args any) (string, error) {
 	if args == nil {
 		args = object{}

@@ -1251,6 +1251,161 @@ func TestServerEndToEndChatTrampolineUnwrapsDeferredToolCall(t *testing.T) {
 	}
 }
 
+func TestChatTrampolineMessagesErrorSchemaReminder(t *testing.T) {
+	model := provider.Model{ID: "gemini-4-neon", Endpoint: "/chat/completions", Tools: true}
+	reqBody := `{
+		"model":"gemini-4-neon",
+		"max_tokens":128,
+		"tools":[
+			{"name":"ToolSearch","description":"Search","input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},
+			{"name":"SendMessage","description":"Send a message","defer_loading":true,"input_schema":{"type":"object","properties":{"recipient":{"type":"string"},"body":{"type":"string"}},"required":["recipient","body"]}},
+			{"name":"SecretTool","description":"Unloaded secret","defer_loading":true,"input_schema":{"type":"object","properties":{"secret":{"type":"string"}},"required":["secret"]}},
+			{"name":"invoke_deferred_tool","description":"Same-named deferred tool","defer_loading":true,"input_schema":{"type":"object","properties":{"flag":{"type":"boolean"}},"required":["flag"]}}
+		],
+		"messages":[
+			{"role":"user","content":"start"},
+			{"role":"assistant","content":[{"type":"tool_use","id":"ts1","name":"ToolSearch","input":{"query":"SendMessage"}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"ts1","content":[
+				{"type":"tool_reference","tool_name":"SendMessage"},
+				{"type":"tool_reference","tool_name":"invoke_deferred_tool"}
+			]}]},
+			{"role":"assistant","content":[
+				{"type":"tool_use","id":"c_err_str","name":"SendMessage","input":{"recipient":"alice"}},
+				{"type":"tool_use","id":"c_err_mm","name":"SendMessage","input":{"recipient":"bob"}},
+				{"type":"tool_use","id":"c_err_empty","name":"invoke_deferred_tool","input":{}},
+				{"type":"tool_use","id":"c_ok","name":"SendMessage","input":{"recipient":"alice","body":"hi"}},
+				{"type":"tool_use","id":"c_direct_err","name":"ToolSearch","input":{}},
+				{"type":"tool_use","id":"c_unloaded_err","name":"SecretTool","input":{}}
+			]},
+			{"role":"user","content":[
+				{"type":"tool_result","tool_use_id":"c_err_str","is_error":true,"content":"InputValidationError: missing body"},
+				{"type":"tool_result","tool_use_id":"c_err_mm","is_error":true,"content":[
+					{"type":"text","text":"bad payload"},
+					{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}
+				]},
+				{"type":"tool_result","tool_use_id":"c_err_empty","is_error":true,"content":""},
+				{"type":"tool_result","tool_use_id":"c_ok","content":"sent"},
+				{"type":"tool_result","tool_use_id":"c_direct_err","is_error":true,"content":"missing query"},
+				{"type":"tool_result","tool_use_id":"c_unloaded_err","is_error":true,"content":"tool not loaded"}
+			]}
+		]
+	}`
+	out, _, _, err := messagesToChatRequest([]byte(reqBody), model)
+	if err != nil {
+		t.Fatalf("messagesToChatRequest: %v", err)
+	}
+	toolByCallID := map[string]object{}
+	for _, raw := range array(parsed(t, string(out))["messages"]) {
+		msg := obj(raw)
+		if text(msg["role"]) == "tool" {
+			toolByCallID[text(msg["tool_call_id"])] = msg
+		}
+	}
+
+	// 1. Errored deferred tool with string content gets the exact reminder + schema.
+	strContent := text(toolByCallID["c_err_str"]["content"])
+	if !strings.HasPrefix(strContent, "[Tool error]\nInputValidationError: missing body\n\nReminder for deferred tool \"SendMessage\":") {
+		t.Fatalf("c_err_str missing reminder prefix: %q", strContent)
+	}
+	if !strings.Contains(strContent, `"required":["recipient","body"]`) {
+		t.Fatalf("c_err_str missing SendMessage schema: %q", strContent)
+	}
+
+	// 2. Errored deferred tool with multimodal content keeps image and appends reminder text part.
+	mmParts := array(toolByCallID["c_err_mm"]["content"])
+	if len(mmParts) != 4 {
+		t.Fatalf("c_err_mm parts len = %d, want 4: %#v", len(mmParts), mmParts)
+	}
+	if text(obj(mmParts[2])["type"]) != "image_url" {
+		t.Fatalf("c_err_mm image part lost: %#v", mmParts)
+	}
+	lastMM := text(obj(mmParts[3])["text"])
+	if !strings.Contains(lastMM, `Reminder for deferred tool "SendMessage"`) || !strings.Contains(lastMM, `"required":["recipient","body"]`) {
+		t.Fatalf("c_err_mm trailing reminder invalid: %q", lastMM)
+	}
+
+	// 3. Same-named deferred tool with empty string error content gets reminder with no extra blank break.
+	emptyContent := text(toolByCallID["c_err_empty"]["content"])
+	if !strings.HasPrefix(emptyContent, "[Tool error]\n\nReminder for deferred tool \"invoke_deferred_tool\":") {
+		t.Fatalf("c_err_empty unexpected content: %q", emptyContent)
+	}
+	if !strings.Contains(emptyContent, `"flag"`) {
+		t.Fatalf("c_err_empty missing schema: %q", emptyContent)
+	}
+
+	// 4. Successful deferred tool gets no reminder.
+	if got := text(toolByCallID["c_ok"]["content"]); got != "sent" {
+		t.Fatalf("c_ok content = %q, want %q", got, "sent")
+	}
+
+	// 5. Direct tool error gets no reminder.
+	if got := text(toolByCallID["c_direct_err"]["content"]); got != "[Tool error]\nmissing query" {
+		t.Fatalf("c_direct_err content = %q, want %q", got, "[Tool error]\nmissing query")
+	}
+
+	// 6. Unloaded deferred tool error must not leak schema.
+	if got := text(toolByCallID["c_unloaded_err"]["content"]); got != "[Tool error]\ntool not loaded" {
+		t.Fatalf("c_unloaded_err leaked schema: %q", got)
+	}
+}
+
+func TestChatTrampolineErrorSchemaReminderChronologicalPrefix(t *testing.T) {
+	model := provider.Model{ID: "gemini-4-neon", Endpoint: "/chat/completions", Tools: true}
+	turn1 := `{
+		"model":"gemini-4-neon",
+		"max_tokens":128,
+		"tools":[
+			{"name":"ToolSearch","description":"Search","input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}
+		],
+		"messages":[
+			{"role":"user","content":"start"},
+			{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"Deploy","description":"Deploy service","input_schema":{"type":"object","properties":{"env":{"type":"string"}},"required":["env"]}}}}]},
+			{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Deploy","input":{}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","is_error":true,"content":"missing env"}]}
+		]
+	}`
+	turn2 := `{
+		"model":"gemini-4-neon",
+		"max_tokens":128,
+		"tools":[
+			{"name":"ToolSearch","description":"Search","input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}
+		],
+		"messages":[
+			{"role":"user","content":"start"},
+			{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"Deploy","description":"Deploy service","input_schema":{"type":"object","properties":{"env":{"type":"string"}},"required":["env"]}}}}]},
+			{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Deploy","input":{}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","is_error":true,"content":"missing env"}]},
+			{"role":"assistant","content":[{"type":"tool_use","id":"c2","name":"Deploy","input":{"env":"prod"}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"c2","content":"deployed"}]}
+		]
+	}`
+	out1, _, _, err := messagesToChatRequest([]byte(turn1), model)
+	if err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	out2, _, _, err := messagesToChatRequest([]byte(turn2), model)
+	if err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+	msgs1 := array(parsed(t, string(out1))["messages"])
+	msgs2 := array(parsed(t, string(out2))["messages"])
+	// Prefix of turn2 must be byte-identical to turn1 (preserving prompt cache across error recovery).
+	b1, _ := json.Marshal(msgs1)
+	b2Prefix, _ := json.Marshal(msgs2[:len(msgs1)])
+	if string(b1) != string(b2Prefix) {
+		t.Fatalf("prefix mutated across turns:\nturn1: %s\nturn2: %s", b1, b2Prefix)
+	}
+	// c1 error includes Deploy's schema reminder; c2 success does not.
+	c1Content := text(obj(msgs2[3])["content"])
+	c2Content := text(obj(msgs2[5])["content"])
+	if !strings.Contains(c1Content, `Reminder for deferred tool "Deploy"`) || !strings.Contains(c1Content, `"required":["env"]`) {
+		t.Fatalf("c1 reminder missing Deploy schema: %q", c1Content)
+	}
+	if c2Content != "deployed" {
+		t.Fatalf("c2 content = %q, want %q", c2Content, "deployed")
+	}
+}
+
 func chatToolNames(raw any) []string {
 	list := array(raw)
 	names := make([]string, 0, len(list))

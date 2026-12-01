@@ -37,6 +37,7 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, *ch
 		}
 	}
 
+	deferredCallTarget := map[string]string{}
 	for index, value := range array(src["messages"]) {
 		role, blocks, err := normalizeMessageBlocks(obj(value), index)
 		if err != nil {
@@ -96,7 +97,7 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, *ch
 					if id == "" {
 						return fail(errors.New("tool_result needs tool_use_id"))
 					}
-					toolContent, err := chatToolResultContent(block, definitions, model, trampoline)
+					toolContent, err := chatToolResultContent(block, definitions, model, trampoline, deferredCallTarget[id])
 					if err != nil {
 						return fail(err)
 					}
@@ -136,6 +137,7 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, *ch
 					callName := name
 					var encoded string
 					if trampoline.shouldWrapHistoryCall(name) {
+						deferredCallTarget[id] = name
 						callName = trampoline.name
 						wrapped, err := trampoline.wrapArguments(name, args)
 						if err != nil {
@@ -366,11 +368,23 @@ func chatContentPart(b object) (object, error) {
 	return nil, fmt.Errorf("Messages content block %q cannot be converted to Chat Completions", text(b["type"]))
 }
 
-func chatToolResultContent(block object, definitions map[string]object, model provider.Model, trampoline *chatToolTrampoline) (any, error) {
+func chatToolResultContent(block object, definitions map[string]object, model provider.Model, trampoline *chatToolTrampoline, deferredTarget string) (any, error) {
 	errorResult, _ := block["is_error"].(bool)
+	reminder := ""
+	if errorResult && deferredTarget != "" {
+		reminder = trampoline.formatErrorSchemaReminder(deferredTarget)
+	}
 	if s, ok := block["content"].(string); ok {
 		if errorResult {
-			return "[Tool error]\n" + s, nil
+			out := "[Tool error]\n" + s
+			if reminder != "" {
+				if s == "" {
+					out = "[Tool error]\n\n" + reminder
+				} else {
+					out += "\n\n" + reminder
+				}
+			}
+			return out, nil
 		}
 		return s, nil
 	}
@@ -413,6 +427,9 @@ func chatToolResultContent(block object, definitions map[string]object, model pr
 			return nil, err
 		}
 		parts = append(parts, part)
+	}
+	if reminder != "" {
+		parts = append(parts, object{"type": "text", "text": reminder})
 	}
 	if len(parts) == 0 {
 		return "", nil

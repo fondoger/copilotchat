@@ -125,6 +125,24 @@ Required next tool call: invoke "<targetName>" using the "<trampolineName>" tool
 
 若 `tool_choice` 指向尚未加载或不存在的延迟工具，请求直接返回 400 错误。
 
+### 5. 延迟工具调用报错时的 Schema 提醒（Anthropic Messages）
+
+在长对话中，延迟工具的首次内联定义可能距当前轮次很远；当客户端校验或执行该延迟工具失败并返回 `tool_result`（`is_error: true`）时，网关会在该错误结果末尾被动附带该工具当时生效的 schema 与调用格式，帮助模型直接在下一轮修正参数：
+
+```text
+Reminder for deferred tool "<name>": verify arguments against its schema and invoke via "<trampolineName>" with {"name": "<name>", "arguments": { ... }}.
+Schema:
+<compact JSON>
+```
+
+触发与格式规则：
+
+- 仅当 `tool_result` 带 `is_error: true`，对应的历史 `tool_use` 被分发工具包装，且目标延迟工具此前已在历史中展开（通过 `tool_reference` 或 `tool_addition`）时触发。
+- `tool_result.content` 为字符串时，在 `[Tool error]\n<content>` 后以 `\n\n` 拼接提醒文本（`<content>` 为空串时输出 `[Tool error]\n\n<reminder>`）；为内容块数组（含多模态图片等）时，作为末尾的 `text` 块追加。
+- 附带的 `<compact JSON>` 复用该工具此前在历史中展开时生成的规范化定义（`t.expanded[name]`），生成结果确定，后续重试和对话轮次中该条错误消息的字节内容保持不变，不影响 Prompt Cache 前缀。
+- 未加载的延迟工具、直接工具以及成功返回（`is_error` 为 `false` 或省略）的 `tool_result` 均不附加提醒。
+- OpenAI Responses 协议的 `function_call_output` / `custom_tool_call_output` 在传输层没有 `is_error` 字段，因此该机制仅作用于 Anthropic Messages 桥接路径。
+
 ## 四、请求与响应的完整往返流程
 
 ### 1. Anthropic Messages → Chat Completions（Claude Code）
@@ -134,7 +152,7 @@ Required next tool call: invoke "<targetName>" using the "<trampolineName>" tool
 3. **模型调用与响应解包**：模型输出 `invoke_deferred_tool({"name": "SendMessage", "arguments": {"recipient": "alice", "body": "hi"}})`。
    - **非流式**：网关解析外层 JSON，直接向客户端返回 `tool_use(name: "SendMessage", input: {"recipient": "alice", "body": "hi"})`。
    - **流式（SSE）**：流式状态机识别到工具名为 `invoke_deferred_tool` 时，缓冲该工具调用（以及排在其后的并行工具调用，以保持上游索引顺序），待参数完整后在 `finish()` 阶段解包并发出标准 `content_block_start` / `input_json_delta` / `content_block_stop`。排在分发工具之前的直接工具继续实时逐块流式输出。
-4. **后续历史回放**：客户端在下一轮历史中回传解包后的 `tool_use(name: "SendMessage", ...)`。网关发现 `SendMessage` 不在直接工具集合中，自动将其重包装为 `invoke_deferred_tool({"name":"SendMessage","arguments":{...}})`（`name` 字段在前，保留 `json.Number` 精度），使模型看到的对话历史与自身上一轮实际发出的工具调用完全一致。
+4. **后续历史回放**：客户端在下一轮历史中回传解包后的 `tool_use(name: "SendMessage", ...)`。网关发现 `SendMessage` 不在直接工具集合中，自动将其重包装为 `invoke_deferred_tool({"name":"SendMessage","arguments":{...}})`（`name` 字段在前，保留 `json.Number` 精度），使模型看到的对话历史与自身上一轮实际发出的工具调用完全一致。若该调用的 `tool_result` 携带 `is_error: true`，网关在该条 `tool` 消息末尾附带第 3.5 节的 schema 提醒。
 
 ### 2. OpenAI Responses → Chat Completions（Codex）
 
