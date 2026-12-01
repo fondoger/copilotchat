@@ -14,7 +14,8 @@ func TestClaudeModelPickerAndCapabilities(t *testing.T) {
 		{ID: "plugin:example/claude-sonnet-4.6", ProviderName: "Example Models", Model: provider.Model{ID: "claude-sonnet-4.6", Name: "Claude Sonnet 4.6", Endpoint: "/v1/messages", ContextWindow: 200000}},
 		{ID: "github-copilot/gpt-6.1-sol", ProviderName: "GitHub Copilot", Model: provider.Model{ID: "gpt-6.1-sol", Name: "GPT 6.1 Sol", Endpoint: "/responses", ThinkingEfforts: []string{"high", "none", "xhigh", "low"}, ContextWindow: 400000}},
 		{ID: "github-copilot/plain", Model: provider.Model{ID: "plain", Endpoint: "/responses"}},
-		{ID: "github-copilot/chat-only", Model: provider.Model{ID: "chat-only", Endpoint: "/chat/completions"}},
+		{ID: "github-copilot/gemini-4-neon", Model: provider.Model{ID: "gemini-4-neon", Endpoint: "/chat/completions"}},
+		{ID: "github-copilot/embed-only", Model: provider.Model{ID: "embed-only", Endpoint: "/embeddings"}},
 	}}
 	config, err := Generate(o)
 	if err != nil {
@@ -35,16 +36,16 @@ func TestClaudeModelPickerAndCapabilities(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows := parsed.ModelPicker.Options
-	if len(rows) != 3 || !parsed.ModelPicker.ReplaceBuiltInOptions {
+	if len(rows) != 4 || !parsed.ModelPicker.ReplaceBuiltInOptions {
 		t.Fatal(config)
 	}
 	if rows[0].Model != o.Models[0].ID || rows[0].BehavesAs != "claude-sonnet-4-6" || rows[0].Label != "Claude Sonnet 4.6 (Example Models)" || rows[1].BehavesAs != "" {
 		t.Fatal(config)
 	}
-	if rows[1].Model != o.Models[1].ID+"[1m]" || rows[2].Model != o.Models[2].ID+"[1m]" {
+	if rows[1].Model != o.Models[1].ID+"[1m]" || rows[2].Model != o.Models[2].ID+"[1m]" || rows[3].Model != o.Models[3].ID+"[1m]" {
 		t.Fatal("non-Claude models must request the 1M context tier", config)
 	}
-	if len(parsed.ModelSettings) != 3 || parsed.ModelSettings[o.Models[1].ID].MaxEffortLevel != "xhigh" || parsed.ModelSettings[o.Models[1].ID].AutoCompactWindow != float64(340000) || parsed.ModelSettings[o.Models[1].ID].RealWindowSize != 400000 {
+	if len(parsed.ModelSettings) != 4 || parsed.ModelSettings[o.Models[1].ID].MaxEffortLevel != "xhigh" || parsed.ModelSettings[o.Models[1].ID].AutoCompactWindow != float64(340000) || parsed.ModelSettings[o.Models[1].ID].RealWindowSize != 400000 {
 		t.Fatal(config)
 	}
 	if claude := parsed.ModelSettings[o.Models[0].ID]; claude.RealWindowSize != 200000 || claude.AutoCompactWindow != nil || claude.MaxEffortLevel != "" {

@@ -27,7 +27,7 @@ func TestClaudeDefaultsUseUnsharedModelsAndPreserveUnavailableIdentity(t *testin
 				case "missing model":
 					a.providers["work"].models = nil
 				case "wrong protocol":
-					a.providers["work"].models = []provider.Model{{ID: "gpt-5.5", Endpoint: "/chat/completions"}}
+					a.providers["work"].models = []provider.Model{{ID: "gpt-5.5", Endpoint: "/embeddings"}}
 				}
 				selected := a.claudeDefaults(p)[key]
 				if selected.ProviderID != "work" || selected.Model.ID != "gpt-5.5" {

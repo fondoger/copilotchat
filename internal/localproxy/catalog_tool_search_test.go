@@ -16,6 +16,7 @@ func TestCodexCatalogSearchCapability(t *testing.T) {
 		{"gpt-public-alias", provider.Model{ID: "grok-4.7", Endpoint: "/responses", Tools: true}, false},
 		{"other-responses", provider.Model{ID: "mai-code", Endpoint: "/responses", Tools: true}, false},
 		{"messages-tools", provider.Model{ID: "claude", Endpoint: "/v1/messages", Tools: true}, true},
+		{"chat-tools", provider.Model{ID: "gemini-4-neon", Endpoint: "/chat/completions", Tools: true}, true},
 		{"no-tools", provider.Model{ID: "gpt", Endpoint: "/responses"}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -33,7 +34,7 @@ func TestCodexCatalogSearchCapability(t *testing.T) {
 			}
 		})
 	}
-	models := []Model{{ID: "incompatible", Model: provider.Model{ID: "gpt", Endpoint: "/chat/completions", Tools: true}}}
+	models := []Model{{ID: "incompatible", Model: provider.Model{ID: "embed", Endpoint: "/embeddings", Tools: true}}}
 	if rows := array(parsed(t, string(CodexCatalog(models)))["models"]); len(rows) != 0 {
 		t.Fatal("catalog must exclude unroutable models", rows)
 	}
