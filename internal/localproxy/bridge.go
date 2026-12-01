@@ -144,7 +144,11 @@ var errSSEDone = errors.New("sse done")
 func readSSEObjects(r io.Reader, label string, stopOnDone bool, onEvent func(object) error) (bool, error) {
 	done := false
 	err := eventsse.Read(r, MaxBody, func(_, payload string) error {
-		if strings.TrimSpace(payload) == "[DONE]" {
+		trimmed := strings.TrimSpace(payload)
+		if trimmed == "" {
+			return nil
+		}
+		if trimmed == "[DONE]" {
 			if stopOnDone {
 				done = true
 				return errSSEDone

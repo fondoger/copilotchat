@@ -212,21 +212,21 @@ func modelEnabled(p *store.Provider, id string) bool {
 }
 
 func (a *app) setModelEnabled(providerID, modelID string, enabled bool) {
-	a.applyModelVisibility(providerID, modelID, enabled)
+	a.applyModelVisibility(providerID, modelID, false, enabled)
 }
 
 func (a *app) setAllModelsEnabled(providerID string, enabled bool) {
-	a.applyModelVisibility(providerID, "", enabled)
+	a.applyModelVisibility(providerID, "", true, enabled)
 }
 
-func (a *app) applyModelVisibility(providerID, modelID string, enabled bool) {
+func (a *app) applyModelVisibility(providerID, modelID string, all, enabled bool) {
 	p, r := a.provider(providerID), a.providers[providerID]
 	if p == nil || r == nil {
 		return
 	}
 	changed := false
 	for _, model := range r.models {
-		if modelID != "" && model.ID != modelID {
+		if !all && model.ID != modelID {
 			continue
 		}
 		if enabled {
