@@ -108,6 +108,11 @@ func TestImagePasteChecksCurrentModelAndKeepsDraft(t *testing.T) {
 	if a.send() || len(a.attachments) != 1 || a.draft != "Keep my draft" {
 		t.Fatal("send did not reject incompatible attachments without discarding the draft")
 	}
+	a.chooseModel(store.DefaultProviderID, "vision")
+	tt.Frame()
+	if !tt.HasText("Thinking · high") {
+		t.Fatalf("thinking selection not restored in the chat UI: %v", tt.Texts())
+	}
 }
 
 func TestReplyStatsAccumulateAndPreserveUnknownCacheUsage(t *testing.T) {

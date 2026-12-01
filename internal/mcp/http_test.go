@@ -69,7 +69,7 @@ func TestHTTPInitializationPaginationSSEAndCleanup(t *testing.T) {
 			}
 		case "tools/call":
 			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprint(w, ": keepalive\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":\"server-ping\"}\n\n")
+			fmt.Fprint(w, ": keepalive\n\nid: prime-1\nretry: 1000\ndata:\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":\"server-ping\"}\n\n")
 			w.(http.Flusher).Flush()
 			payload, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": message.ID, "result": ToolResult{Content: []Content{{Type: "text", Text: "hello"}}, StructuredContent: map[string]any{"ok": true}}})
 			fmt.Fprintf(w, "event: message\ndata: %s\n\n", payload)

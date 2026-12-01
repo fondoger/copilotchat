@@ -838,14 +838,26 @@ func TestMessagesChatTrampolinePrefixInvarianceAndRoundTrip(t *testing.T) {
 		t.Fatalf("missing forced deferred tool instruction: %v", lastMsg)
 	}
 
-	// Non-streaming JSON response unwrapping (including double-encoded arguments string).
+	// Forced tool_choice rejects an unwrapped call to a different tool.
+	if _, err := chatCompletionToMessage(parsed(t, `{
+		"id":"cmpl-wrong",
+		"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
+			{"id":"c1","type":"function","function":{"name":"invoke_deferred_tool","arguments":"{\"name\":\"WebFetch\",\"arguments\":{\"url\":\"https://example.com\"}}"}}
+		]}}],
+		"usage":{"prompt_tokens":100,"completion_tokens":20}
+	}`), "github-copilot/gemini-4-neon", "gemini-4-neon", tr3); err == nil {
+		t.Fatal("expected error when trampoline unwrapped a tool other than forced tool_choice")
+	}
+
+	// Non-streaming JSON response unwrapping (including double-encoded arguments string)
+	// when no tool_choice restriction is active (tr2).
 	msg, err := chatCompletionToMessage(parsed(t, `{
 		"id":"cmpl-ns",
 		"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
 			{"id":"c1","type":"function","function":{"name":"invoke_deferred_tool","arguments":"{\"name\":\"WebFetch\",\"arguments\":\"{\\\"url\\\":\\\"https://example.com\\\"}\"}"}}
 		]}}],
 		"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":90}}
-	}`), "github-copilot/gemini-4-neon", "gemini-4-neon", tr3)
+	}`), "github-copilot/gemini-4-neon", "gemini-4-neon", tr2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -899,6 +911,45 @@ func TestMessagesChatTrampolineCollisionAndTruncation(t *testing.T) {
 	writeChatMessagesResponse(w, response(truncSSE), "github-copilot/gemini-4-neon", "gemini-4-neon", true, tr)
 	if strings.Contains(w.Body.String(), "event: error") || !strings.Contains(w.Body.String(), `"stop_reason":"max_tokens"`) {
 		t.Fatalf("truncated trampoline call on length should finish cleanly as max_tokens: %s", w.Body.String())
+	}
+
+	// Deferred tool literally named invoke_deferred_tool must both unwrap and re-wrap on history replay.
+	reqSelfNamed, _ := json.Marshal(object{
+		"model": "github-copilot/gemini-4-neon",
+		"tools": []any{
+			object{"name": "ToolSearch", "description": "Search", "input_schema": object{"type": "object", "properties": object{"query": object{"type": "string"}}, "required": []any{"query"}}},
+			object{"name": "invoke_deferred_tool", "description": "Deferred tool sharing trampoline name", "defer_loading": true, "input_schema": object{"type": "object", "properties": object{"foo": object{"type": "string"}}, "required": []any{"foo"}}},
+		},
+		"messages": []any{
+			object{"role": "user", "content": "find"},
+			object{"role": "assistant", "content": []any{object{"type": "tool_use", "id": "s1", "name": "ToolSearch", "input": object{"query": "invoke"}}}},
+			object{"role": "user", "content": []any{object{"type": "tool_result", "tool_use_id": "s1", "content": []any{object{"type": "tool_reference", "tool_name": "invoke_deferred_tool"}}}}},
+			object{"role": "assistant", "content": []any{object{"type": "tool_use", "id": "c1", "name": "invoke_deferred_tool", "input": object{"foo": "bar"}}}},
+			object{"role": "user", "content": []any{object{"type": "tool_result", "tool_use_id": "c1", "content": "ok"}}},
+		},
+	})
+	encSelf, _, trSelf, err := messagesToChatRequest(reqSelfNamed, model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oSelf := parsed(t, string(encSelf))
+	asstSelf := obj(array(oSelf["messages"])[3])
+	callSelf := obj(obj(array(asstSelf["tool_calls"])[0])["function"])
+	if text(callSelf["name"]) != "invoke_deferred_tool" || text(callSelf["arguments"]) != `{"name":"invoke_deferred_tool","arguments":{"foo":"bar"}}` {
+		t.Fatalf("deferred tool named invoke_deferred_tool was not re-wrapped in history: %v", callSelf)
+	}
+	msgSelf, err := chatCompletionToMessage(parsed(t, `{
+		"id":"cmpl-self",
+		"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
+			{"id":"c2","type":"function","function":{"name":"invoke_deferred_tool","arguments":"{\"name\":\"invoke_deferred_tool\",\"arguments\":{\"foo\":\"baz\"}}"}}
+		]}}]
+	}`), "github-copilot/gemini-4-neon", "gemini-4-neon", trSelf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockSelf := obj(array(msgSelf["content"])[0])
+	if text(blockSelf["name"]) != "invoke_deferred_tool" || text(obj(blockSelf["input"])["foo"]) != "baz" {
+		t.Fatalf("deferred tool named invoke_deferred_tool failed to unwrap: %v", msgSelf)
 	}
 }
 
@@ -969,7 +1020,22 @@ func TestResponsesChatTrampolineNamespacesCustomToolsAndReplay(t *testing.T) {
 		t.Fatalf("missing forced deferred tool instruction in Responses request: %v", last)
 	}
 
-	// Streamed response unwrapping: both namespaced function_call and deferred custom_tool_call restore cleanly.
+	// Forced tool_choice on crm.lookup rejects an unwrapped call to a different tool (patcher).
+	wrongChoiceSSE := strings.Join([]string{
+		fmt.Sprintf(`data: {"id":"cr-bad","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c_pat","type":"function","function":{"name":"invoke_deferred_tool","arguments":%q}}]}}]}`, `{"name":"patcher","arguments":{"input":"*** Begin Patch"}}`),
+		`data: {"id":"cr-bad","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n\n")
+	wWrong := httptest.NewRecorder()
+	writeChatResponsesResponse(wWrong, response(wrongChoiceSSE), "github-copilot/gemini-4-neon", "gemini-4-neon", true, bridge2)
+	if !strings.Contains(wWrong.Body.String(), "event: error") || !strings.Contains(wWrong.Body.String(), "instead of forced tool") {
+		t.Fatalf("expected forced tool_choice mismatch error, got: %s", wWrong.Body.String())
+	}
+
+	// Streamed response unwrapping without forced tool_choice: both namespaced function_call
+	// and deferred custom_tool_call restore cleanly.
+	bridge2.trampoline.forcedTool = ""
 	sse := strings.Join([]string{
 		fmt.Sprintf(`data: {"id":"cr-1","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c_crm","type":"function","function":{"name":"invoke_deferred_tool","arguments":%q}}]}}]}`, fmt.Sprintf(`{"name":%q,"arguments":{"id":"cust-7"}}`, crmAlias)),
 		fmt.Sprintf(`data: {"id":"cr-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"c_pat","type":"function","function":{"name":"invoke_deferred_tool","arguments":%q}}]}}]}`, `{"name":"patcher","arguments":{"input":"*** Begin Patch"}}`),
@@ -1050,6 +1116,77 @@ func TestResponsesChatTrampolineNamespacesCustomToolsAndReplay(t *testing.T) {
 	}
 	if text(obj(obj(calls3[2])["function"])["name"]) != "shell" {
 		t.Fatalf("direct shell call must not be wrapped: %v", calls3[2])
+	}
+
+	// Schema update on re-discovery must re-expand the updated schema in place
+	// while an identical repeat still collapses to the short reminder.
+	reqSchemaUpdate, _ := json.Marshal(object{
+		"model":        "github-copilot/gemini-4-neon",
+		"instructions": "You are Codex.",
+		"tools":        baseTools,
+		"input": []any{
+			object{"type": "message", "role": "user", "content": "search crm"},
+			object{"type": "tool_search_call", "call_id": "ts_1", "execution": "client", "arguments": object{"query": "crm"}},
+			object{"type": "tool_search_output", "call_id": "ts_1", "execution": "client", "status": "completed", "tools": []any{
+				object{"type": "namespace", "name": "crm", "tools": []any{
+					object{"type": "function", "name": "lookup", "description": "Lookup v1", "parameters": object{"type": "object", "properties": object{"id": object{"type": "string"}}, "required": []any{"id"}}},
+				}},
+			}},
+			object{"type": "tool_search_call", "call_id": "ts_2", "execution": "client", "arguments": object{"query": "crm"}},
+			object{"type": "tool_search_output", "call_id": "ts_2", "execution": "client", "status": "completed", "tools": []any{
+				object{"type": "namespace", "name": "crm", "tools": []any{
+					object{"type": "function", "name": "lookup", "description": "Lookup v1", "parameters": object{"type": "object", "properties": object{"id": object{"type": "string"}}, "required": []any{"id"}}},
+				}},
+			}},
+			object{"type": "tool_search_call", "call_id": "ts_3", "execution": "client", "arguments": object{"query": "crm"}},
+			object{"type": "tool_search_output", "call_id": "ts_3", "execution": "client", "status": "completed", "tools": []any{
+				object{"type": "namespace", "name": "crm", "tools": []any{
+					object{"type": "function", "name": "lookup", "description": "Lookup v2", "parameters": object{"type": "object", "properties": object{"customer_id": object{"type": "string"}}, "required": []any{"customer_id"}}},
+				}},
+			}},
+		},
+	})
+	encUpd, _, _, err := responsesToChatRequest(reqSchemaUpdate, model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgsUpd := array(parsed(t, string(encUpd))["messages"])
+	if !strings.Contains(text(obj(msgsUpd[5])["content"]), "is already loaded above.") {
+		t.Fatalf("identical repeat discovery should collapse to reminder, got: %s", text(obj(msgsUpd[5])["content"]))
+	}
+	if !strings.Contains(text(obj(msgsUpd[7])["content"]), `"customer_id"`) || strings.Contains(text(obj(msgsUpd[7])["content"]), "is already loaded above.") {
+		t.Fatalf("updated tool schema should re-expand in place, got: %s", text(obj(msgsUpd[7])["content"]))
+	}
+
+	// Compaction / tool-removed request containing historical tool_search_output
+	// must NOT inject invoke_deferred_tool or instruct the model to invoke old tools.
+	reqCompact, _ := json.Marshal(object{
+		"model":        "github-copilot/gemini-4-neon",
+		"instructions": "Summarize this conversation.",
+		"input": []any{
+			object{"type": "message", "role": "user", "content": "search crm"},
+			object{"type": "tool_search_call", "call_id": "ts_1", "execution": "client", "arguments": object{"query": "crm"}},
+			object{"type": "tool_search_output", "call_id": "ts_1", "execution": "client", "status": "completed", "tools": []any{
+				object{"type": "namespace", "name": "crm", "tools": []any{
+					object{"type": "function", "name": "lookup", "description": "Lookup", "parameters": object{"type": "object", "properties": object{"id": object{"type": "string"}}, "required": []any{"id"}}},
+				}},
+			}},
+			object{"type": "message", "role": "user", "content": "compact now"},
+		},
+	})
+	encCompact, _, bridgeCompact, err := responsesToChatRequest(reqCompact, model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bridgeCompact.trampoline != nil {
+		t.Fatalf("tool-less compaction request should not activate trampoline")
+	}
+	oCompact := parsed(t, string(encCompact))
+	if oCompact["tools"] != nil {
+		t.Fatalf("tool-less compaction request should not emit top-level tools: %v", oCompact["tools"])
+	}
+	if strings.Contains(string(encCompact), "invoke_deferred_tool") {
+		t.Fatalf("tool-less compaction request should not mention invoke_deferred_tool: %s", string(encCompact))
 	}
 }
 

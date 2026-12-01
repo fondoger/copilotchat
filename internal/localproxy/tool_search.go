@@ -119,7 +119,7 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 		return nil, nil // Native Responses owns client/server discovery and namespace replay.
 	}
 	original := array(src["input"])
-	relevant, searchDeclared, hasDeferred, hasSearchOutput := false, false, false, false
+	relevant, searchDeclared, hasDeferred := false, false, false
 	for _, v := range array(src["tools"]) {
 		t := obj(v)
 		if t["type"] == "tool_search" {
@@ -141,14 +141,11 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 	}
 	for _, v := range original {
 		t := obj(v)
-		if t["type"] == "tool_search_output" {
-			hasSearchOutput = true
-		}
 		if t["type"] == "tool_search_call" || t["type"] == "tool_search_output" || t["namespace"] != nil {
 			relevant = true
 		}
 	}
-	useTrampoline := options.trampoline && (searchDeclared || hasDeferred || hasSearchOutput)
+	useTrampoline := options.trampoline && (searchDeclared || hasDeferred)
 	var c *toolSearchContext
 	if relevant {
 		c = newToolSearchContext()
@@ -409,6 +406,10 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 						alias := c.names[d.id]
 						if directNames[alias] {
 							sections = append(sections, fmt.Sprintf("Tool %q is already available directly in the top-level tool list.", alias))
+							continue
+						}
+						if !deferredLoaded[alias] {
+							sections = append(sections, fmt.Sprintf("Historical tool search result %q (not currently available).", alias))
 							continue
 						}
 						fn, _, err := responsesToolToChatFunction(d.tool, alias, options.model)

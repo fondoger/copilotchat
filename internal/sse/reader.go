@@ -16,15 +16,16 @@ func Read(reader io.Reader, maxBytes int, handle func(event, data string) error)
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, min(4096, maxBytes)), maxBytes)
 	var event string
-	var data []string
-	size, first := 0, true
+	var data strings.Builder
+	hasData, first := false, true
 	dispatch := func() error {
-		if len(data) == 0 {
-			event, size = "", 0
+		if !hasData {
+			event = ""
 			return nil
 		}
-		err := handle(event, strings.Join(data, "\n"))
-		event, data, size = "", nil, 0
+		err := handle(event, data.String())
+		event, hasData = "", false
+		data.Reset()
 		return err
 	}
 	for scanner.Scan() {
@@ -48,14 +49,18 @@ func Read(reader io.Reader, maxBytes int, handle func(event, data string) error)
 		case "event":
 			event = value
 		case "data":
-			if len(data) > 0 {
-				size++
+			extra := len(value)
+			if hasData {
+				extra++
 			}
-			size += len(value)
-			if size > maxBytes {
+			if data.Len()+extra > maxBytes {
 				return ErrTooLarge
 			}
-			data = append(data, value)
+			if hasData {
+				data.WriteByte('\n')
+			}
+			data.WriteString(value)
+			hasData = true
 		}
 	}
 	if err := scanner.Err(); err != nil {

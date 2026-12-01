@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -51,6 +52,25 @@ func send(t *testing.T, method, url, body string, headers map[string]string) *ht
 	}
 	t.Cleanup(func() { res.Body.Close() })
 	return res
+}
+
+func TestCloseReleasesListenerBeforeServeStarts(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	address := listener.Addr().String()
+	s := New("fixture-key")
+	// Model the interval after Start returns but before its Serve goroutine runs.
+	s.listener, s.http = listener, &http.Server{Handler: s}
+	s.Close()
+
+	rebound, err := net.Listen("tcp4", address)
+	if err != nil {
+		t.Fatalf("port remained occupied after Close: %v", err)
+	}
+	rebound.Close()
 }
 
 func TestRoutingAuthenticationAndRawProtocol(t *testing.T) {

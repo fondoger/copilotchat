@@ -17,7 +17,9 @@ Chat Completions 上游缺少原生的动态工具加载语法（Anthropic 的 `
 | 桥接路径 | 激活条件（满足任意一项） |
 | --- | --- |
 | Messages → Chat (`chat_messages.go`) | `tools` 中包含符合 Claude Code SDK 契约的客户端 `ToolSearch`（`type` 为空或 `custom`、`name == "ToolSearch"`、对象参数含必填字符串 `query`）；或任意工具声明了 `defer_loading: true`；或 `messages` 中存在 `role: "system"` 的 `tool_addition` 块 |
-| Responses → Chat (`tool_search.go` + `chat_responses.go`) | `tools` 中包含 `type: "tool_search"`；或任意顶层/命名空间内工具声明了 `defer_loading: true`；或 `input` 中存在 `tool_search_output` |
+| Responses → Chat (`tool_search.go` + `chat_responses.go`) | `tools` 中包含 `type: "tool_search"`；或任意顶层/命名空间内工具声明了 `defer_loading: true` |
+
+若会话首轮没有 `ToolSearch` 也没有 `defer_loading: true`，仅在后续轮次通过 `tool_addition` 中途加入工具，分发工具会在首次出现 `tool_addition` 那一轮追加到顶层 `tools`（带来一次性的首轮追加），之后的轮次与后续 `tool_addition` 保持顶层 `tools` 不变。当 Responses 客户端移除 `tool_search` 且不再声明 `defer_loading` 工具（例如 compaction 摘要请求）时，网关不启用分发工具，历史 `tool_search_output` 按纯文本摘要回放。
 
 ### 顶层工具表构成
 
@@ -93,16 +95,18 @@ Schema:
 
 其中 `<compact JSON>` 由确定性结构体 `chatTrampolineInlineSpec` 序列化生成，顶层键顺序固定为 `name`、`description`（非空时输出）、`parameters`、`strict`（为 `true` 时输出）：
 
-- `parameters` 经过与顶层工具一致的 `normalizeChatToolSchema` 规范化（裁剪未声明在 `properties` 中的 `required` 字段、转换联合类型与 Draft-04 边界等），并保留 `json.Number` 数值精度。
+- `parameters` 经过与顶层工具一致的 `normalizeChatToolSchema` 规范化（裁剪未声明在 `properties` 中的 `required` 字段、转换联合类型与 Draft-04 边界等），并保留 `json.Number` 数值精度；`strict: true` 字段保留在内联 JSON 中供模型遵循，外层分发工具的 `arguments` 为开放对象，由客户端在执行前校验目标参数。
 - Responses 的 `custom` 工具通过 `customToolSchemaAndDescription` 转为 `{"input": "..."}` 对象 schema，保留其格式/语法说明。
 
 ### 3. 同一延迟工具被重复引用时的精简提醒
 
-同一延迟工具在后续轮次再次出现在 `tool_reference` 或 `tool_search_output` 中时，原有历史中的首次展开保持不变，新位置输出单行提醒：
+同一延迟工具在后续轮次再次出现在 `tool_reference` 或 `tool_search_output` 中且规范化后的定义 JSON 与上次完全一致时，原有历史中的首次展开保持不变，新位置输出单行提醒：
 
 ```text
 Deferred tool "<name>" is already loaded above. Invoke it via "<trampolineName>" with {"name": "<name>", "arguments": { ... }}.
 ```
+
+若该工具重新发现时的参数或描述发生变化，网关在新位置重新展开更新后的完整 schema。
 
 若 `tool_reference` 指向非延迟的直接工具，Messages 桥接输出 `Loaded tool: <name>`；Responses 的 `tool_search_output` 指向直接工具时输出 `Tool "<alias>" is already available directly in the top-level tool list.`。
 
@@ -110,12 +114,14 @@ Deferred tool "<name>" is already loaded above. Invoke it via "<trampolineName>"
 
 当客户端显式通过 `tool_choice` 强制调用某个已加载的延迟工具时：
 
-1. 上游 `tool_choice` 改写为 `{"type": "function", "function": {"name": "<trampolineName>"}}`。
+1. 上游 `tool_choice` 改写为 `{"type": "function", "function": {"name": "<trampolineName>"}}`，并在分发状态中记录强制目标名。
 2. 在上游 `messages` 数组末尾追加一条 `role: "system"` 消息（位于历史之后，不影响已有前缀，也不会被客户端持久化回后续轮次）：
 
 ```text
 Required next tool call: invoke "<targetName>" using the "<trampolineName>" tool with {"name": "<targetName>", "arguments": { ... }}.
 ```
+
+3. 响应解包时校验模型通过分发工具调用的目标名与强制目标一致，不一致时返回错误。
 
 若 `tool_choice` 指向尚未加载或不存在的延迟工具，请求直接返回 400 错误。
 

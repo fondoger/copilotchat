@@ -200,7 +200,10 @@ func TestForwardingKeepsKeyAcrossBindFailureAndRestart(t *testing.T) {
 	a.stopForwarding()
 	a.state = saved
 	a.startForwarding()
-	if a.forwarder == nil || a.state.Settings.LocalKey != key {
+	if a.forwarder == nil {
+		t.Fatalf("restart failed: %s", a.forwardError)
+	}
+	if a.state.Settings.LocalKey != key {
 		t.Fatal("restart changed the local key")
 	}
 }

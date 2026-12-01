@@ -33,11 +33,11 @@ type chatTrampolineCallPayload struct {
 // and Codex tool_search / tool_search_output) so upstream implicit prefix
 // caching is never invalidated by tool-list mutations.
 type chatToolTrampoline struct {
-	name       string          // Fixed top-level trampoline tool name.
-	direct     map[string]bool // Top-level direct tool names (excluding the trampoline itself).
-	deferred   map[string]bool // Deferred tools available via the trampoline in this request.
-	expanded   map[string]bool // Deferred tools whose full inline schema has already been emitted.
-	forcedTool string          // Non-empty when tool_choice targeted a deferred tool.
+	name       string            // Fixed top-level trampoline tool name.
+	direct     map[string]bool   // Top-level direct tool names (excluding the trampoline itself).
+	deferred   map[string]bool   // Deferred tools available via the trampoline in this request.
+	expanded   map[string]string // Deferred tool name -> last emitted inline spec JSON.
+	forcedTool string            // Non-empty when tool_choice targeted a deferred tool.
 }
 
 func newChatToolTrampoline(direct map[string]bool) *chatToolTrampoline {
@@ -45,7 +45,7 @@ func newChatToolTrampoline(direct map[string]bool) *chatToolTrampoline {
 		name:     pickTrampolineToolName(direct),
 		direct:   direct,
 		deferred: map[string]bool{},
-		expanded: map[string]bool{},
+		expanded: map[string]string{},
 	}
 }
 
@@ -69,7 +69,9 @@ func (t *chatToolTrampoline) isTrampoline(name string) bool {
 }
 
 func (t *chatToolTrampoline) shouldWrapHistoryCall(name string) bool {
-	return t != nil && name != "" && name != t.name && !t.direct[name]
+	// Client history only contains real client tool calls, never trampoline calls,
+	// so any non-direct tool must be wrapped even if its name matches t.name.
+	return t != nil && name != "" && !t.direct[name]
 }
 
 func chatTrampolineParameters() object {
@@ -111,18 +113,13 @@ func (t *chatToolTrampoline) responsesToolDefinition() object {
 }
 
 // formatInlineTool renders a deterministic inline prompt for a deferred tool at
-// the exact history position where it was discovered. Repeat references emit a
-// short reminder so earlier turns stay untouched and later turns stay compact.
+// the exact history position where it was discovered. Identical repeat
+// references emit a short reminder so earlier turns stay untouched and later
+// turns stay compact; schema changes re-expand the updated definition in place.
 func (t *chatToolTrampoline) formatInlineTool(fn object, namespace, originalName string) (string, error) {
 	name := text(fn["name"])
 	if name == "" {
 		return "", errors.New("deferred tool is missing its name")
-	}
-	if t.expanded[name] {
-		return fmt.Sprintf(
-			"Deferred tool %q is already loaded above. Invoke it via %q with {\"name\": %q, \"arguments\": { ... }}.",
-			name, t.name, name,
-		), nil
 	}
 	strict, _ := fn["strict"].(bool)
 	spec := chatTrampolineInlineSpec{
@@ -135,14 +132,21 @@ func (t *chatToolTrampoline) formatInlineTool(fn object, namespace, originalName
 	if err != nil {
 		return "", err
 	}
-	t.expanded[name] = true
+	encodedStr := string(encoded)
+	if prev, ok := t.expanded[name]; ok && prev == encodedStr {
+		return fmt.Sprintf(
+			"Deferred tool %q is already loaded above. Invoke it via %q with {\"name\": %q, \"arguments\": { ... }}.",
+			name, t.name, name,
+		), nil
+	}
+	t.expanded[name] = encodedStr
 	header := fmt.Sprintf("Loaded deferred tool %q.", name)
 	if namespace != "" && originalName != "" {
 		header = fmt.Sprintf("Loaded deferred tool %q (namespace %q, tool %q).", name, namespace, originalName)
 	}
 	return fmt.Sprintf(
 		"%s\nThis tool is not declared in the top-level tool list. To call it, invoke the %q tool with:\n{\"name\": %q, \"arguments\": { ... }}\nSchema:\n%s",
-		header, t.name, name, string(encoded),
+		header, t.name, name, encodedStr,
 	), nil
 }
 
@@ -183,6 +187,9 @@ func (t *chatToolTrampoline) unwrapCall(rawArgs string) (string, object, string,
 	}
 	if t != nil && targetName == t.name && !t.deferred[targetName] {
 		return "", nil, "", errors.New("Chat Completions trampoline tool cannot invoke itself")
+	}
+	if t != nil && t.forcedTool != "" && targetName != t.forcedTool {
+		return "", nil, "", fmt.Errorf("Chat Completions trampoline tool invoked %q instead of forced tool %q", targetName, t.forcedTool)
 	}
 
 	var targetArgs object

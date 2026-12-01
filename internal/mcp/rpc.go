@@ -1,8 +1,11 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"time"
 )
 
 const maxMessageBytes = 32 << 20
@@ -24,6 +27,40 @@ type RPCError struct {
 }
 
 func (e *RPCError) Error() string { return fmt.Sprintf("MCP error %d: %s", e.Code, e.Message) }
+
+func marshalRPCMessage(message rpcMessage) ([]byte, error) {
+	data, err := json.Marshal(message)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxMessageBytes {
+		return nil, errors.New("MCP request exceeds 32 MiB")
+	}
+	return data, nil
+}
+
+// serverRequestReply builds an explicit reply for server-initiated JSON-RPC
+// requests (this client advertises no sampling, elicitation, or roots).
+func serverRequestReply(message rpcMessage) (rpcMessage, bool) {
+	if len(message.ID) == 0 || string(message.ID) == "null" {
+		return rpcMessage{}, false
+	}
+	reply := rpcMessage{JSONRPC: "2.0", ID: message.ID}
+	if message.Method == "ping" {
+		reply.Result = json.RawMessage(`{}`)
+	} else {
+		reply.Error = &RPCError{Code: -32601, Message: "Client method not supported"}
+	}
+	return reply, true
+}
+
+func sendCancelNotification(notify func(context.Context, string, any) error, id string) {
+	go func() {
+		cancelCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = notify(cancelCtx, "notifications/cancelled", map[string]any{"requestId": json.RawMessage(id), "reason": "client request cancelled"})
+	}()
+}
 
 func responseResult(message rpcMessage) (json.RawMessage, error) {
 	if message.JSONRPC != "2.0" {
