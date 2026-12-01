@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -162,6 +163,9 @@ func (t *httpTransport) post(ctx context.Context, message rpcMessage, wantRespon
 func (t *httpTransport) readEventStream(ctx context.Context, reader io.Reader, id json.RawMessage) (rpcMessage, error) {
 	var matched rpcMessage
 	err := sse.Read(reader, maxMessageBytes, func(_, payload string) error {
+		if strings.TrimSpace(payload) == "" {
+			return nil
+		}
 		var message rpcMessage
 		if err := json.Unmarshal([]byte(payload), &message); err != nil {
 			return fmt.Errorf("decode MCP event: %w", err)
