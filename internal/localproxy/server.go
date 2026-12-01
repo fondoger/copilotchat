@@ -382,6 +382,7 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 	var bridge *responsesBridge
 	var toolSearch *toolSearchContext
 	var messagesSearch *messagesSearchContext
+	var chatTrampoline *chatToolTrampoline
 	countTokens := endpoint == "/v1/messages/count_tokens"
 	if desktop && !countTokens {
 		body = normalizeDesktopEffort(body, model.Model)
@@ -389,7 +390,7 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 	stream := false
 	if converted && !countTokens {
 		if convertedToChat {
-			body, stream, err = messagesToChatRequest(body, model.Model)
+			body, stream, chatTrampoline, err = messagesToChatRequest(body, model.Model)
 			if err != nil {
 				apiError(w, 400, err.Error())
 				return
@@ -529,7 +530,7 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	if converted {
 		if convertedToChat {
-			writeChatMessagesResponse(w, response, envelope.Model, model.Model.ID, stream)
+			writeChatMessagesResponse(w, response, envelope.Model, model.Model.ID, stream, chatTrampoline)
 			return
 		}
 		writeMessagesResponse(w, response, envelope.Model, stream, messagesSearch)

@@ -33,16 +33,8 @@ func detectMessagesSearch(src object, model provider.Model) (*messagesSearchCont
 				}
 			}
 		case "", "custom":
-			schema := obj(tool["input_schema"])
-			properties := obj(schema["properties"])
-			if name == "ToolSearch" && schema["type"] == "object" && text(obj(properties["query"])["type"]) == "string" {
-				required := false
-				for _, v := range array(schema["required"]) {
-					required = required || v == "query"
-				}
-				if required {
-					mode = "client"
-				}
+			if isClientToolSearchDefinition(tool) {
+				mode = "client"
 			}
 		}
 		if mode != "" {

@@ -3,6 +3,7 @@ package localproxy
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -67,7 +68,7 @@ func TestNormalizeChatToolSchema(t *testing.T) {
 func TestMessagesToChatRequestConversionAndPrefixStability(t *testing.T) {
 	model := provider.Model{ID: "gemini-4-neon", Endpoint: "/chat/completions", Reasoning: true, ThinkingEfforts: []string{"low", "medium", "high", "xhigh"}}
 	turn1 := `{"model":"public/gemini","stream":true,"max_tokens":2048,"system":[{"type":"text","text":"sys-1","cache_control":{"type":"ephemeral"}},{"type":"text","text":"sys-2"}],"messages":[{"role":"user","content":[{"type":"text","text":"inspect","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"thinking","thinking":"plan","signature":"foreign-signature"},{"type":"text","text":"reading"},{"type":"tool_use","id":"call_1","name":"read","input":{"n":9007199254740993}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"ok"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}]}],"tools":[{"name":"read","description":"Read file","input_schema":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n","ghost"]},"cache_control":{"type":"ephemeral"}}],"tool_choice":{"type":"any","disable_parallel_tool_use":true},"output_config":{"effort":"max"}}`
-	encoded1, stream, err := messagesToChatRequest([]byte(turn1), model)
+	encoded1, stream, _, err := messagesToChatRequest([]byte(turn1), model)
 	if err != nil || !stream {
 		t.Fatal(err)
 	}
@@ -115,7 +116,7 @@ func TestMessagesToChatRequestConversionAndPrefixStability(t *testing.T) {
 	// Prefix stability: moving cache_control to the latest message must leave
 	// tools and messages[0..3] byte-for-byte identical.
 	turn2 := `{"model":"public/gemini","stream":true,"max_tokens":2048,"system":[{"type":"text","text":"sys-1"},{"type":"text","text":"sys-2"}],"messages":[{"role":"user","content":[{"type":"text","text":"inspect"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"plan","signature":"foreign-signature"},{"type":"text","text":"reading"},{"type":"tool_use","id":"call_1","name":"read","input":{"n":9007199254740993}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"ok"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}],"cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":"next"},{"role":"user","content":[{"type":"text","text":"follow-up","cache_control":{"type":"ephemeral"}}]}],"tools":[{"name":"read","description":"Read file","input_schema":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n","ghost"]}}],"tool_choice":{"type":"any","disable_parallel_tool_use":true},"output_config":{"effort":"max"}}`
-	encoded2, _, err := messagesToChatRequest([]byte(turn2), model)
+	encoded2, _, _, err := messagesToChatRequest([]byte(turn2), model)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +150,7 @@ func TestMessagesChatReasoningOpaqueRoundTripAndInterleavedTools(t *testing.T) {
 	}, "\n\n")
 
 	w := httptest.NewRecorder()
-	writeChatMessagesResponse(w, response(sse), "github-copilot/gemini-4-neon", "gemini-4-neon", true)
+	writeChatMessagesResponse(w, response(sse), "github-copilot/gemini-4-neon", "gemini-4-neon", true, nil)
 	if w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
 	}
@@ -238,7 +239,7 @@ func TestMessagesChatReasoningOpaqueRoundTripAndInterleavedTools(t *testing.T) {
 			}},
 		},
 	})
-	replayed, _, err := messagesToChatRequest(nextReq, provider.Model{ID: "gemini-4-neon", Endpoint: "/chat/completions"})
+	replayed, _, _, err := messagesToChatRequest(nextReq, provider.Model{ID: "gemini-4-neon", Endpoint: "/chat/completions"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,7 +404,7 @@ func TestChatBridgeRejectsTruncatedStreamsAndPDFs(t *testing.T) {
 	// Truncated SSE stream without [DONE] or finish_reason must fail cleanly.
 	trunc := "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n"
 	wm := httptest.NewRecorder()
-	writeChatMessagesResponse(wm, response(trunc), "github-copilot/gemini-4-neon", "gemini-4-neon", true)
+	writeChatMessagesResponse(wm, response(trunc), "github-copilot/gemini-4-neon", "gemini-4-neon", true, nil)
 	if !strings.Contains(wm.Body.String(), "event: error") {
 		t.Fatalf("truncated messages stream did not emit error: %s", wm.Body.String())
 	}
@@ -415,7 +416,7 @@ func TestChatBridgeRejectsTruncatedStreamsAndPDFs(t *testing.T) {
 
 	// PDF documents must be rejected cleanly with 400 on chat-completions-only models.
 	pdfReq := `{"model":"m","messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}]}]}`
-	if _, _, err := messagesToChatRequest([]byte(pdfReq), provider.Model{ID: "gemini-4-neon"}); err == nil {
+	if _, _, _, err := messagesToChatRequest([]byte(pdfReq), provider.Model{ID: "gemini-4-neon"}); err == nil {
 		t.Fatal("PDF document should be rejected for chat completions bridge")
 	}
 
@@ -630,7 +631,7 @@ func TestChatBridgeTruncatedToolOnLengthAndContentFilterRefusal(t *testing.T) {
 	}
 
 	wRefM := httptest.NewRecorder()
-	writeChatMessagesResponse(wRefM, response(sseRef), "github-copilot/gemini-4-neon", "gemini-4-neon", true)
+	writeChatMessagesResponse(wRefM, response(sseRef), "github-copilot/gemini-4-neon", "gemini-4-neon", true, nil)
 	if !strings.Contains(wRefM.Body.String(), "Cannot assist.") || !strings.Contains(wRefM.Body.String(), `"stop_reason":"refusal"`) {
 		t.Fatalf("refusal lost in Messages stream: %s", wRefM.Body.String())
 	}
@@ -646,4 +647,478 @@ func TestReadChatEventsSkipsEmptySSEFrames(t *testing.T) {
 	if err != nil || !done || len(got) != 2 || got[0] != 1 || got[1] != 2 {
 		t.Fatalf("readChatEvents() = (done=%v, err=%v, got=%v), want done=true, [1 2]", done, err, got)
 	}
+}
+
+func TestMessagesChatTrampolinePrefixInvarianceAndRoundTrip(t *testing.T) {
+	model := provider.Model{ID: "gemini-4-neon", Endpoint: "/chat/completions", Tools: true}
+	toolsDef := []any{
+		object{"name": "read", "description": "Read a file", "input_schema": object{"type": "object", "properties": object{"path": object{"type": "string"}}, "required": []any{"path"}}},
+		object{"name": "ToolSearch", "description": "Find deferred tools", "input_schema": object{"type": "object", "properties": object{"query": object{"type": "string"}}, "required": []any{"query"}}},
+		object{"name": "SendMessage", "description": "Send a message", "defer_loading": true, "input_schema": object{"type": "object", "properties": object{"id": object{"type": "integer"}, "body": object{"type": "string"}}, "required": []any{"id", "body", "ghost"}}},
+		object{"name": "UnloadedTool", "description": "Never loaded", "defer_loading": true, "input_schema": object{"type": "object", "properties": object{}}},
+	}
+
+	// Turn 1: before any deferred tool is loaded, top-level tools already include
+	// direct tools + ToolSearch + invoke_deferred_tool, excluding deferred tools.
+	req1, _ := json.Marshal(object{
+		"model":    "github-copilot/gemini-4-neon",
+		"stream":   true,
+		"system":   "You are Claude Code.",
+		"tools":    toolsDef,
+		"messages": []any{object{"role": "user", "content": "find SendMessage"}},
+	})
+	encoded1, _, tr1, err := messagesToChatRequest(req1, model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr1 == nil || tr1.name != chatTrampolineDefaultName {
+		t.Fatalf("expected active default trampoline, got %#v", tr1)
+	}
+	o1 := parsed(t, string(encoded1))
+	t1Names := chatToolNames(o1["tools"])
+	if !reflect.DeepEqual(t1Names, []string{"read", "ToolSearch", "invoke_deferred_tool"}) {
+		t.Fatalf("turn 1 tools = %v, want [read ToolSearch invoke_deferred_tool]", t1Names)
+	}
+
+	// Turn 2: ToolSearch returns tool_reference("SendMessage"). Top-level tools
+	// must be byte-for-byte identical to Turn 1, and SendMessage's normalized
+	// schema + calling instructions appear inline in the tool message.
+	req2, _ := json.Marshal(object{
+		"model":  "github-copilot/gemini-4-neon",
+		"stream": true,
+		"system": "You are Claude Code.",
+		"tools":  toolsDef,
+		"messages": []any{
+			object{"role": "user", "content": "find SendMessage"},
+			object{"role": "assistant", "content": []any{
+				object{"type": "tool_use", "id": "tu_search", "name": "ToolSearch", "input": object{"query": "SendMessage"}},
+			}},
+			object{"role": "user", "content": []any{
+				object{"type": "tool_result", "tool_use_id": "tu_search", "content": []any{
+					object{"type": "tool_reference", "tool_name": "SendMessage"},
+				}},
+			}},
+		},
+	})
+	encoded2, _, tr2, err := messagesToChatRequest(req2, model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o2 := parsed(t, string(encoded2))
+	bTools1, _ := json.Marshal(o1["tools"])
+	bTools2, _ := json.Marshal(o2["tools"])
+	if string(bTools1) != string(bTools2) {
+		t.Fatalf("top-level tools changed after tool_reference:\n  turn1: %s\n  turn2: %s", bTools1, bTools2)
+	}
+	msgs2 := array(o2["messages"])
+	toolMsg2 := text(obj(msgs2[3])["content"])
+	if !strings.Contains(toolMsg2, `Loaded deferred tool "SendMessage".`) || !strings.Contains(toolMsg2, `invoke the "invoke_deferred_tool" tool`) || strings.Contains(toolMsg2, `"ghost"`) {
+		t.Fatalf("unexpected inline deferred tool prompt: %s", toolMsg2)
+	}
+	// Earlier prefix messages[0..1] stay byte-for-byte identical.
+	for i := 0; i < 2; i++ {
+		m1, _ := json.Marshal(array(o1["messages"])[i])
+		m2, _ := json.Marshal(msgs2[i])
+		if string(m1) != string(m2) {
+			t.Fatalf("message[%d] drifted between turn 1 and turn 2:\n  %s\n  %s", i, m1, m2)
+		}
+	}
+
+	// Streaming response unwrapping: trampoline call at index 0 followed by a
+	// direct tool at index 1 must unwrap in upstream order and preserve precision.
+	sse := strings.Join([]string{
+		`data: {"id":"chatcmpl-tr","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c_def","type":"function","function":{"name":"invoke_deferred_tool","arguments":"{\"name\":\"SendMessage\",\"arguments\":"}}]}}]}`,
+		`data: {"id":"chatcmpl-tr","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"c_dir","type":"function","function":{"name":"read","arguments":"{\"path\":\"a.go\"}"}}]}}]}`,
+		`data: {"id":"chatcmpl-tr","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"id\":9007199254740993,\"body\":\"hi\"}}"}}]}}]}`,
+		`data: {"id":"chatcmpl-tr","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n\n")
+	wStream := httptest.NewRecorder()
+	writeChatMessagesResponse(wStream, response(sse), "github-copilot/gemini-4-neon", "gemini-4-neon", true, tr2)
+	if wStream.Code != 200 {
+		t.Fatalf("stream status %d: %s", wStream.Code, wStream.Body.String())
+	}
+	var gotTools []string
+	var gotJSON []string
+	for _, frame := range strings.Split(strings.TrimSpace(wStream.Body.String()), "\n\n") {
+		for _, line := range strings.Split(frame, "\n") {
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			ev := parsed(t, strings.TrimPrefix(line, "data: "))
+			if text(ev["type"]) == "content_block_start" && text(obj(ev["content_block"])["type"]) == "tool_use" {
+				gotTools = append(gotTools, text(obj(ev["content_block"])["name"]))
+			}
+			if text(ev["type"]) == "content_block_delta" && text(obj(ev["delta"])["type"]) == "input_json_delta" {
+				gotJSON = append(gotJSON, text(obj(ev["delta"])["partial_json"]))
+			}
+		}
+	}
+	if !reflect.DeepEqual(gotTools, []string{"SendMessage", "read"}) {
+		t.Fatalf("unwrapped tool order = %v, want [SendMessage read]\nbody: %s", gotTools, wStream.Body.String())
+	}
+	if len(gotJSON) != 2 || !strings.Contains(gotJSON[0], "9007199254740993") || gotJSON[1] != `{"path":"a.go"}` {
+		t.Fatalf("unexpected unwrapped tool args: %v", gotJSON)
+	}
+
+	// Turn 3: replay SendMessage tool_use, repeat SendMessage tool_reference,
+	// add mid-conversation tool_addition, and force tool_choice on SendMessage.
+	req3, _ := json.Marshal(object{
+		"model":  "github-copilot/gemini-4-neon",
+		"stream": false,
+		"system": "You are Claude Code.",
+		"tools":  toolsDef,
+		"tool_choice": object{"type": "tool", "name": "SendMessage"},
+		"messages": []any{
+			object{"role": "user", "content": "find SendMessage"},
+			object{"role": "assistant", "content": []any{
+				object{"type": "tool_use", "id": "tu_search", "name": "ToolSearch", "input": object{"query": "SendMessage"}},
+			}},
+			object{"role": "user", "content": []any{
+				object{"type": "tool_result", "tool_use_id": "tu_search", "content": []any{
+					object{"type": "tool_reference", "tool_name": "SendMessage"},
+				}},
+			}},
+			object{"role": "assistant", "content": []any{
+				object{"type": "tool_use", "id": "c_def", "name": "SendMessage", "input": object{"id": json.Number("9007199254740993"), "body": "hi"}},
+				object{"type": "tool_use", "id": "c_dir", "name": "read", "input": object{"path": "a.go"}},
+			}},
+			object{"role": "user", "content": []any{
+				object{"type": "tool_result", "tool_use_id": "c_def", "content": "sent"},
+				object{"type": "tool_result", "tool_use_id": "c_dir", "content": []any{
+					object{"type": "tool_reference", "tool_name": "SendMessage"},
+				}},
+			}},
+			object{"role": "system", "content": []any{
+				object{"type": "tool_addition", "tool": object{
+					"type": "tool_definition",
+					"definition": object{
+						"name": "WebFetch", "description": "Fetch URL",
+						"input_schema": object{"type": "object", "properties": object{"url": object{"type": "string"}}, "required": []any{"url"}},
+					},
+				}},
+			}},
+		},
+	})
+	encoded3, _, tr3, err := messagesToChatRequest(req3, model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o3 := parsed(t, string(encoded3))
+	bTools3, _ := json.Marshal(o3["tools"])
+	if string(bTools1) != string(bTools3) {
+		t.Fatalf("top-level tools drifted on turn 3 (tool_addition/replay):\n  turn1: %s\n  turn3: %s", bTools1, bTools3)
+	}
+	msgs3 := array(o3["messages"])
+	// Verify historical assistant calls: SendMessage wrapped, read unwrapped.
+	asstCalls := array(obj(msgs3[4])["tool_calls"])
+	if text(obj(obj(asstCalls[0])["function"])["name"]) != "invoke_deferred_tool" || !strings.Contains(text(obj(obj(asstCalls[0])["function"])["arguments"]), `"name":"SendMessage"`) || !strings.Contains(text(obj(obj(asstCalls[0])["function"])["arguments"]), `9007199254740993`) {
+		t.Fatalf("historical deferred tool_use was not re-wrapped properly: %v", asstCalls[0])
+	}
+	if text(obj(obj(asstCalls[1])["function"])["name"]) != "read" {
+		t.Fatalf("direct tool_use must not be wrapped: %v", asstCalls[1])
+	}
+	// Repeat reference emits compact reminder instead of repeating full schema.
+	repeatToolResult := text(obj(msgs3[6])["content"])
+	if !strings.Contains(repeatToolResult, `Deferred tool "SendMessage" is already loaded above.`) {
+		t.Fatalf("repeat tool_reference should emit concise reminder, got: %s", repeatToolResult)
+	}
+	// Mid-conversation tool_addition stays inline inside the system message.
+	sysAddition := obj(msgs3[7])
+	if text(sysAddition["role"]) != "system" || !strings.Contains(text(sysAddition["content"]), `Loaded deferred tool "WebFetch".`) {
+		t.Fatalf("tool_addition not expanded inline in system message: %v", sysAddition)
+	}
+	// tool_choice targeting deferred SendMessage forces invoke_deferred_tool + trailing nudge.
+	if text(obj(obj(o3["tool_choice"])["function"])["name"]) != "invoke_deferred_tool" {
+		t.Fatalf("tool_choice did not target trampoline: %v", o3["tool_choice"])
+	}
+	lastMsg := obj(msgs3[len(msgs3)-1])
+	if text(lastMsg["role"]) != "system" || !strings.Contains(text(lastMsg["content"]), `Required next tool call: invoke "SendMessage"`) {
+		t.Fatalf("missing forced deferred tool instruction: %v", lastMsg)
+	}
+
+	// Non-streaming JSON response unwrapping (including double-encoded arguments string).
+	msg, err := chatCompletionToMessage(parsed(t, `{
+		"id":"cmpl-ns",
+		"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
+			{"id":"c1","type":"function","function":{"name":"invoke_deferred_tool","arguments":"{\"name\":\"WebFetch\",\"arguments\":\"{\\\"url\\\":\\\"https://example.com\\\"}\"}"}}
+		]}}],
+		"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":90}}
+	}`), "github-copilot/gemini-4-neon", "gemini-4-neon", tr3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c0 := obj(array(msg["content"])[0])
+	if text(c0["type"]) != "tool_use" || text(c0["name"]) != "WebFetch" || text(obj(c0["input"])["url"]) != "https://example.com" {
+		t.Fatalf("non-streaming trampoline unwrap failed: %v", msg)
+	}
+
+	// tool_choice targeting an unloaded deferred tool must be rejected.
+	reqBadChoice, _ := json.Marshal(object{
+		"model":       "github-copilot/gemini-4-neon",
+		"tools":       toolsDef,
+		"tool_choice": object{"type": "tool", "name": "UnloadedTool"},
+		"messages":    []any{object{"role": "user", "content": "hi"}},
+	})
+	if _, _, _, err := messagesToChatRequest(reqBadChoice, model); err == nil {
+		t.Fatal("expected error for tool_choice targeting unloaded deferred tool")
+	}
+}
+
+func TestMessagesChatTrampolineCollisionAndTruncation(t *testing.T) {
+	model := provider.Model{ID: "gemini-4-neon", Endpoint: "/chat/completions", Tools: true}
+	req, _ := json.Marshal(object{
+		"model": "github-copilot/gemini-4-neon",
+		"tools": []any{
+			object{"name": "invoke_deferred_tool", "description": "User's own direct tool", "input_schema": object{"type": "object", "properties": object{}}},
+			object{"name": "SecretTool", "description": "Deferred", "defer_loading": true, "input_schema": object{"type": "object", "properties": object{}}},
+		},
+		"messages": []any{object{"role": "user", "content": "hi"}},
+	})
+	encoded, _, tr, err := messagesToChatRequest(req, model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr == nil || tr.name != chatTrampolineFallbackBase {
+		t.Fatalf("expected fallback trampoline name %q, got %#v", chatTrampolineFallbackBase, tr)
+	}
+	names := chatToolNames(parsed(t, string(encoded))["tools"])
+	if !reflect.DeepEqual(names, []string{"invoke_deferred_tool", "cc_invoke_deferred_tool"}) {
+		t.Fatalf("unexpected tools after name collision: %v", names)
+	}
+
+	// Truncated trampoline JSON on finish_reason="length" must drop cleanly without failing.
+	truncSSE := strings.Join([]string{
+		`data: {"id":"c-len","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c0","type":"function","function":{"name":"cc_invoke_deferred_tool","arguments":"{\"name\":\"SecretTool\",\"arguments\":{\"k\":"}}]}}]}`,
+		`data: {"id":"c-len","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n\n")
+	w := httptest.NewRecorder()
+	writeChatMessagesResponse(w, response(truncSSE), "github-copilot/gemini-4-neon", "gemini-4-neon", true, tr)
+	if strings.Contains(w.Body.String(), "event: error") || !strings.Contains(w.Body.String(), `"stop_reason":"max_tokens"`) {
+		t.Fatalf("truncated trampoline call on length should finish cleanly as max_tokens: %s", w.Body.String())
+	}
+}
+
+func TestResponsesChatTrampolineNamespacesCustomToolsAndReplay(t *testing.T) {
+	model := provider.Model{ID: "gemini-4-neon", Endpoint: "/chat/completions", Tools: true}
+	baseTools := []any{
+		object{"type": "function", "name": "shell", "description": "Run command", "parameters": object{"type": "object", "properties": object{"cmd": object{"type": "string"}}, "required": []any{"cmd"}}},
+		object{"type": "tool_search", "execution": "client", "description": "Search tools", "parameters": object{"type": "object", "properties": object{"query": object{"type": "string"}}, "required": []any{"query"}}},
+	}
+
+	// Turn 1: before discovery, top-level tools are [shell, cc_tool_<search>, invoke_deferred_tool].
+	req1, _ := json.Marshal(object{
+		"model":        "github-copilot/gemini-4-neon",
+		"stream":       true,
+		"instructions": "You are Codex.",
+		"tools":        baseTools,
+		"input":        []any{object{"type": "message", "role": "user", "content": "search crm and patch"}},
+	})
+	encoded1, _, _, err := responsesToChatRequest(req1, model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o1 := parsed(t, string(encoded1))
+	t1Names := chatToolNames(o1["tools"])
+	if len(t1Names) != 3 || t1Names[0] != "shell" || !strings.HasPrefix(t1Names[1], "cc_tool_") || t1Names[2] != "invoke_deferred_tool" {
+		t.Fatalf("turn 1 responses tools = %v", t1Names)
+	}
+
+	// Turn 2: tool_search_output returns a namespaced function + a custom tool.
+	req2, _ := json.Marshal(object{
+		"model":        "github-copilot/gemini-4-neon",
+		"stream":       true,
+		"instructions": "You are Codex.",
+		"tools":        baseTools,
+		"tool_choice":  object{"type": "function", "namespace": "crm", "name": "lookup"},
+		"input": []any{
+			object{"type": "message", "role": "user", "content": "search crm and patch"},
+			object{"type": "tool_search_call", "call_id": "ts_1", "execution": "client", "arguments": object{"query": "crm patch"}},
+			object{"type": "tool_search_output", "call_id": "ts_1", "execution": "client", "status": "completed", "tools": []any{
+				object{"type": "namespace", "name": "crm", "tools": []any{
+					object{"type": "function", "name": "lookup", "description": "Lookup customer", "parameters": object{"type": "object", "properties": object{"id": object{"type": "string"}}, "required": []any{"id"}}},
+				}},
+				object{"type": "custom", "name": "patcher", "description": "Apply patch", "format": object{"type": "text"}},
+			}},
+		},
+	})
+	encoded2, _, bridge2, err := responsesToChatRequest(req2, model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o2 := parsed(t, string(encoded2))
+	bTools1, _ := json.Marshal(o1["tools"])
+	bTools2, _ := json.Marshal(o2["tools"])
+	if string(bTools1) != string(bTools2) {
+		t.Fatalf("Responses top-level tools drifted after tool_search_output:\n  turn1: %s\n  turn2: %s", bTools1, bTools2)
+	}
+	crmAlias := bridge2.tools.names[toolIdentity{namespace: "crm", name: "lookup", kind: "function"}]
+	msgs2 := array(o2["messages"])
+	searchOutText := text(obj(msgs2[3])["content"])
+	if !strings.Contains(searchOutText, fmt.Sprintf(`Loaded deferred tool %q (namespace "crm", tool "lookup").`, crmAlias)) ||
+		!strings.Contains(searchOutText, `Loaded deferred tool "patcher".`) {
+		t.Fatalf("tool_search_output missing inline schemas: %s", searchOutText)
+	}
+	if text(obj(obj(o2["tool_choice"])["function"])["name"]) != "invoke_deferred_tool" {
+		t.Fatalf("tool_choice on deferred namespaced tool did not route to trampoline: %v", o2["tool_choice"])
+	}
+	if last := obj(msgs2[len(msgs2)-1]); text(last["role"]) != "system" || !strings.Contains(text(last["content"]), crmAlias) {
+		t.Fatalf("missing forced deferred tool instruction in Responses request: %v", last)
+	}
+
+	// Streamed response unwrapping: both namespaced function_call and deferred custom_tool_call restore cleanly.
+	sse := strings.Join([]string{
+		fmt.Sprintf(`data: {"id":"cr-1","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c_crm","type":"function","function":{"name":"invoke_deferred_tool","arguments":%q}}]}}]}`, fmt.Sprintf(`{"name":%q,"arguments":{"id":"cust-7"}}`, crmAlias)),
+		fmt.Sprintf(`data: {"id":"cr-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"c_pat","type":"function","function":{"name":"invoke_deferred_tool","arguments":%q}}]}}]}`, `{"name":"patcher","arguments":{"input":"*** Begin Patch"}}`),
+		`data: {"id":"cr-1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n\n")
+	wResp := httptest.NewRecorder()
+	writeChatResponsesResponse(wResp, response(sse), "github-copilot/gemini-4-neon", "gemini-4-neon", true, bridge2)
+	var completed object
+	for _, frame := range strings.Split(strings.TrimSpace(wResp.Body.String()), "\n\n") {
+		if strings.Contains(frame, "event: response.completed") {
+			for _, line := range strings.Split(frame, "\n") {
+				if strings.HasPrefix(line, "data: ") {
+					completed = obj(parsed(t, strings.TrimPrefix(line, "data: "))["response"])
+				}
+			}
+		}
+	}
+	if completed == nil {
+		t.Fatalf("no response.completed event: %s", wResp.Body.String())
+	}
+	outItems := array(completed["output"])
+	if len(outItems) != 2 {
+		t.Fatalf("expected 2 output items, got %v", outItems)
+	}
+	fc := obj(outItems[0])
+	if text(fc["type"]) != "function_call" || text(fc["namespace"]) != "crm" || text(fc["name"]) != "lookup" || text(fc["arguments"]) != `{"id":"cust-7"}` {
+		t.Fatalf("namespaced function_call unwrap mismatch: %v", fc)
+	}
+	ctc := obj(outItems[1])
+	if text(ctc["type"]) != "custom_tool_call" || text(ctc["name"]) != "patcher" || text(ctc["input"]) != "*** Begin Patch" {
+		t.Fatalf("deferred custom_tool_call unwrap mismatch: %v", ctc)
+	}
+
+	// Turn 3: replay both deferred calls + a direct shell call -> deferred calls wrap, shell stays direct.
+	req3, _ := json.Marshal(object{
+		"model":        "github-copilot/gemini-4-neon",
+		"stream":       false,
+		"instructions": "You are Codex.",
+		"tools":        baseTools,
+		"input": []any{
+			object{"type": "message", "role": "user", "content": "search crm and patch"},
+			object{"type": "tool_search_call", "call_id": "ts_1", "execution": "client", "arguments": object{"query": "crm patch"}},
+			object{"type": "tool_search_output", "call_id": "ts_1", "execution": "client", "status": "completed", "tools": []any{
+				object{"type": "namespace", "name": "crm", "tools": []any{
+					object{"type": "function", "name": "lookup", "description": "Lookup customer", "parameters": object{"type": "object", "properties": object{"id": object{"type": "string"}}, "required": []any{"id"}}},
+				}},
+				object{"type": "custom", "name": "patcher", "description": "Apply patch", "format": object{"type": "text"}},
+			}},
+			object{"type": "function_call", "call_id": "c_crm", "namespace": "crm", "name": "lookup", "arguments": `{"id":"cust-7"}`},
+			object{"type": "custom_tool_call", "call_id": "c_pat", "name": "patcher", "input": "*** Begin Patch"},
+			object{"type": "function_call", "call_id": "c_sh", "name": "shell", "arguments": `{"cmd":"ls"}`},
+			object{"type": "function_call_output", "call_id": "c_crm", "output": "found"},
+			object{"type": "custom_tool_call_output", "call_id": "c_pat", "output": "patched"},
+			object{"type": "function_call_output", "call_id": "c_sh", "output": "ok"},
+		},
+	})
+	encoded3, _, _, err := responsesToChatRequest(req3, model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o3 := parsed(t, string(encoded3))
+	bTools3, _ := json.Marshal(o3["tools"])
+	if string(bTools1) != string(bTools3) {
+		t.Fatalf("Responses top-level tools drifted on turn 3:\n  turn1: %s\n  turn3: %s", bTools1, bTools3)
+	}
+	asst3 := obj(array(o3["messages"])[4])
+	calls3 := array(asst3["tool_calls"])
+	if len(calls3) != 3 {
+		t.Fatalf("expected 3 assistant tool_calls, got %v", calls3)
+	}
+	if text(obj(obj(calls3[0])["function"])["name"]) != "invoke_deferred_tool" || !strings.Contains(text(obj(obj(calls3[0])["function"])["arguments"]), crmAlias) {
+		t.Fatalf("replayed namespaced call not wrapped: %v", calls3[0])
+	}
+	if text(obj(obj(calls3[1])["function"])["name"]) != "invoke_deferred_tool" || !strings.Contains(text(obj(obj(calls3[1])["function"])["arguments"]), `"name":"patcher"`) || !strings.Contains(text(obj(obj(calls3[1])["function"])["arguments"]), `"input":"*** Begin Patch"`) {
+		t.Fatalf("replayed deferred custom tool call not wrapped: %v", calls3[1])
+	}
+	if text(obj(obj(calls3[2])["function"])["name"]) != "shell" {
+		t.Fatalf("direct shell call must not be wrapped: %v", calls3[2])
+	}
+}
+
+func TestServerEndToEndChatTrampolineUnwrapsDeferredToolCall(t *testing.T) {
+	var upstreamBody []byte
+	client := &rawClient{fn: func(_ context.Context, r provider.RawRequest) (*http.Response, error) {
+		upstreamBody = r.Body
+		return &http.Response{
+			StatusCode: 200,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{
+				"id":"chatcmpl-tr-srv",
+				"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
+					{"id":"call_9","type":"function","function":{"name":"invoke_deferred_tool","arguments":"{\"name\":\"SendMessage\",\"arguments\":{\"to\":\"alice\"}}"}}
+				]}}],
+				"usage":{"prompt_tokens":200,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":180}}
+			}`)),
+		}, nil
+	}}
+	s := New("fixture-key")
+	s.Update(map[string]Target{"p1": {Client: client}}, map[string]Profile{"fixture": {ID: "fixture-id", Models: []Model{
+		{ProviderID: "p1", ID: "github-copilot/gemini-4-neon", Model: provider.Model{ID: "gemini-4-neon", Name: "Gemini 4 Neon", Endpoint: "/chat/completions", Tools: true}},
+	}}})
+	if err := s.Start(0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	base := "http://" + s.Address() + "/fixture"
+
+	reqBody := `{
+		"model":"github-copilot/gemini-4-neon",
+		"max_tokens":128,
+		"tools":[
+			{"name":"ToolSearch","description":"Search","input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},
+			{"name":"SendMessage","description":"Send","defer_loading":true,"input_schema":{"type":"object","properties":{"to":{"type":"string"}},"required":["to"]}}
+		],
+		"messages":[
+			{"role":"user","content":"send to alice"},
+			{"role":"assistant","content":[{"type":"tool_use","id":"ts1","name":"ToolSearch","input":{"query":"SendMessage"}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"ts1","content":[{"type":"tool_reference","tool_name":"SendMessage"}]}]}
+		]
+	}`
+	res := send(t, "POST", base+"/v1/messages", reqBody, map[string]string{
+		"x-api-key":         "fixture-key",
+		"anthropic-version": "2023-06-01",
+	})
+	defer res.Body.Close()
+	resBody, _ := io.ReadAll(res.Body)
+	if res.StatusCode != 200 {
+		t.Fatalf("status %d: %s", res.StatusCode, resBody)
+	}
+	// Upstream must only see [ToolSearch, invoke_deferred_tool], never SendMessage.
+	upNames := chatToolNames(parsed(t, string(upstreamBody))["tools"])
+	if !reflect.DeepEqual(upNames, []string{"ToolSearch", "invoke_deferred_tool"}) {
+		t.Fatalf("upstream tools = %v, want [ToolSearch invoke_deferred_tool]", upNames)
+	}
+	// Client must receive unwrapped tool_use for SendMessage.
+	reply := parsed(t, string(resBody))
+	c0 := obj(array(reply["content"])[0])
+	if text(c0["type"]) != "tool_use" || text(c0["name"]) != "SendMessage" || text(obj(c0["input"])["to"]) != "alice" {
+		t.Fatalf("client did not receive unwrapped SendMessage tool_use: %s", resBody)
+	}
+}
+
+func chatToolNames(raw any) []string {
+	list := array(raw)
+	names := make([]string, 0, len(list))
+	for _, v := range list {
+		names = append(names, text(obj(obj(v)["function"])["name"]))
+	}
+	return names
 }
