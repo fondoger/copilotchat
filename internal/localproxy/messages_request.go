@@ -40,26 +40,9 @@ func messagesToResponsesWithCache(body []byte, model provider.Model, explicit bo
 }
 
 func convertMessagesRequest(body []byte, model provider.Model, explicit bool) ([]byte, bool, *messagesSearchContext, error) {
-	src, err := decodeObject(body)
+	src, stream, cache, err := prepareMessagesRequest(body, explicit)
 	if err != nil {
 		return nil, false, nil, err
-	}
-	stream, _ := src["stream"].(bool)
-	if len(array(src["messages"])) == 0 {
-		return nil, false, nil, errors.New("messages must be a non-empty array")
-	}
-	if err := validateMessagesBridgeFeatures(src); err != nil {
-		return nil, false, nil, err
-	}
-	cache, err := newBridgeCache(src, true)
-	if err != nil {
-		return nil, false, nil, err
-	}
-	if err := cache.validateMessages(src, explicit); err != nil {
-		return nil, false, nil, err
-	}
-	if !explicit {
-		removeMessagesCacheMarkers(src)
 	}
 	searchContext, err := detectMessagesSearch(src, model)
 	if err != nil {
@@ -109,12 +92,9 @@ func convertMessagesRequest(body []byte, model provider.Model, explicit bool) ([
 		}
 	}
 	for index, value := range array(src["messages"]) {
-		message := obj(value)
-		role := text(message["role"])
-		switch role {
-		case "user", "assistant", "system", "developer":
-		default:
-			return nil, false, nil, fmt.Errorf("messages[%d].role %q is unsupported; expected user, assistant, system or developer", index, role)
+		role, blocks, err := normalizeMessageBlocks(obj(value), index)
+		if err != nil {
+			return nil, false, nil, err
 		}
 		instruction := role == "system" || role == "developer"
 		parts := []any{}
@@ -124,14 +104,7 @@ func convertMessagesRequest(body []byte, model provider.Model, explicit bool) ([
 				parts = []any{}
 			}
 		}
-		content := message["content"]
-		if s, ok := content.(string); ok {
-			content = []any{object{"type": "text", "text": s}}
-		}
-		if array(content) == nil {
-			return nil, false, nil, errors.New("message content must be text or an array")
-		}
-		for _, value := range array(content) {
+		for _, value := range blocks {
 			block := obj(value)
 			if role == "system" && block["type"] == "tool_addition" {
 				tool, err := convertMessagesToolAddition(block, model)
@@ -217,13 +190,7 @@ func convertMessagesRequest(body []byte, model provider.Model, explicit bool) ([
 	}
 	// Reasoning models commonly reject sampling controls. Preserve them only
 	// for models that don't advertise reasoning.
-	if !model.Reasoning && len(model.ThinkingEfforts) == 0 {
-		for _, k := range []string{"temperature", "top_p"} {
-			if v, ok := src[k]; ok {
-				dst[k] = v
-			}
-		}
-	}
+	copyNonReasoningSampling(dst, src, model)
 	if effort := responseEffort(src, model); effort != "" {
 		dst["reasoning"] = object{"effort": effort, "summary": "auto"}
 	}
@@ -290,24 +257,16 @@ func convertMessagesRequest(body []byte, model provider.Model, explicit bool) ([
 	if len(tools) > 0 {
 		dst["tools"] = tools
 	}
-	choice := obj(src["tool_choice"])
-	if choice != nil {
-		switch text(choice["type"]) {
-		case "auto", "none":
-			dst["tool_choice"] = choice["type"]
-		case "any":
-			dst["tool_choice"] = "required"
-		case "tool":
-			if search && text(choice["name"]) == "web_search" {
-				dst["tool_choice"] = object{"type": "web_search"}
-			} else {
-				dst["tool_choice"] = object{"type": "function", "name": choice["name"]}
-			}
-		default:
-			return nil, false, nil, errors.New("unsupported tool_choice")
+	if choice := obj(src["tool_choice"]); choice != nil {
+		mapped, parallel, err := mapMessagesToolChoice(choice, search, func(name string) object {
+			return object{"type": "function", "name": name}
+		})
+		if err != nil {
+			return nil, false, nil, err
 		}
-		if disabled, ok := choice["disable_parallel_tool_use"].(bool); ok {
-			dst["parallel_tool_calls"] = !disabled
+		dst["tool_choice"] = mapped
+		if parallel != nil {
+			dst["parallel_tool_calls"] = *parallel
 		}
 	}
 	if schema, ok := messagesJSONSchema(src); ok {

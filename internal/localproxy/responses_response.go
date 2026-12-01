@@ -239,34 +239,21 @@ type responsesContentBlock struct {
 }
 
 type responsesStream struct {
-	w                 http.ResponseWriter
-	model             string
-	bridge            *responsesBridge
-	streaming         bool
-	started, finished bool
-	sequence          int
-	message           object
-	id                string
-	blocks            []*responsesContentBlock
-	output            []any
-	bytes             int
+	responsesEmitter
+	bridge   *responsesBridge
+	finished bool
+	message  object
+	blocks   []*responsesContentBlock
+	output   []any
+	bytes    int
 }
 
 func newResponsesStream(w http.ResponseWriter, model string, bridge *responsesBridge, streaming bool) *responsesStream {
-	return &responsesStream{w: w, model: model, bridge: bridge, streaming: streaming, output: []any{}}
-}
-
-func (s *responsesStream) send(kind string, value object) error {
-	if !s.streaming {
-		return nil
+	return &responsesStream{
+		responsesEmitter: responsesEmitter{w: w, model: model, streaming: streaming},
+		bridge:           bridge,
+		output:           []any{},
 	}
-	value["sequence_number"] = s.sequence
-	s.sequence++
-	return writeSSEEvent(s.w, kind, value)
-}
-
-func (s *responsesStream) snapshot(status string) object {
-	return responseSnapshot(s.id, s.model, status)
 }
 
 func (s *responsesStream) start(message object) error {
@@ -288,10 +275,7 @@ func (s *responsesStream) start(message object) error {
 		s.message = object{}
 	}
 	s.message["id"] = strings.TrimPrefix(s.id, "resp_")
-	if err := s.send("response.created", object{"response": s.snapshot("in_progress")}); err != nil {
-		return err
-	}
-	return s.send("response.in_progress", object{"response": s.snapshot("in_progress")})
+	return s.emitStart()
 }
 
 func (s *responsesStream) addItem(b *responsesContentBlock, item object) error {
@@ -486,32 +470,15 @@ func (s *responsesStream) finishItem(b *responsesContentBlock, item object) erro
 	switch text(item["type"]) {
 	case "message":
 		part := obj(array(item["content"])[0])
-		value, kind, field := text(part["text"]), "response.output_text", "text"
+		value := text(part["text"])
 		if text(part["type"]) == "refusal" {
-			value, kind, field = text(part["refusal"]), "response.refusal", "refusal"
+			value = text(part["refusal"])
 		}
 		current := b.value.String()
 		if !strings.HasPrefix(value, current) {
 			return errors.New("Anthropic final text differs from streamed text")
 		}
-		if suffix := strings.TrimPrefix(value, current); suffix != "" {
-			if err := s.send(kind+".delta", object{"item_id": item["id"], "output_index": b.outputIndex, "content_index": 0, "delta": suffix}); err != nil {
-				return err
-			}
-		}
-		for i, annotation := range array(part["annotations"]) {
-			if err := s.send("response.output_text.annotation.added", object{"item_id": item["id"], "output_index": b.outputIndex, "content_index": 0, "annotation_index": i, "annotation": annotation}); err != nil {
-				return err
-			}
-		}
-		fields["content_index"], fields[field] = 0, value
-		if field == "text" {
-			fields["annotations"] = part["annotations"]
-		}
-		if err := s.send(kind+".done", fields); err != nil {
-			return err
-		}
-		if err := s.send("response.content_part.done", object{"item_id": item["id"], "output_index": b.outputIndex, "content_index": 0, "part": part}); err != nil {
+		if err := s.emitMessagePartClose(b.outputIndex, text(item["id"]), part, strings.TrimPrefix(value, current)); err != nil {
 			return err
 		}
 	case "function_call", "custom_tool_call":

@@ -64,6 +64,15 @@ func (a *app) syncForwardCatalog(id string, models []localproxy.Model) {
 	delete(a.forwardCatalogErrors, id)
 }
 
+func validLocalPort(port int) bool { return port >= 1024 && port <= 65535 }
+
+func effectiveLocalKey(key string) string {
+	if key == "" || (strings.HasPrefix(key, "cc-local-") && len(key) == 73) {
+		return localproxy.DefaultKey
+	}
+	return key
+}
+
 func (a *app) startForwarding() {
 	if a.forwarder != nil {
 		return
@@ -71,18 +80,16 @@ func (a *app) startForwarding() {
 	s := &a.state.Settings
 	if a.agentSetup.portInitialized {
 		port, err := strconv.Atoi(a.agentSetup.portText)
-		if err != nil || port < 1024 || port > 65535 {
+		if err != nil || !validLocalPort(port) {
 			a.forwardError = "Enter a local port from 1024 to 65535."
 			return
 		}
 		s.LocalPort = port
 	}
-	if s.LocalPort < 1024 || s.LocalPort > 65535 {
+	if !validLocalPort(s.LocalPort) {
 		s.LocalPort = localproxy.DefaultPort
 	}
-	if s.LocalKey == "" || (strings.HasPrefix(s.LocalKey, "cc-local-") && len(s.LocalKey) == 73) {
-		s.LocalKey = localproxy.DefaultKey
-	}
+	s.LocalKey = effectiveLocalKey(s.LocalKey)
 	// Persist the key before exposing the endpoint so restart cannot silently
 	// change a copied configuration after a failed settings write.
 	if a.storage != nil {
@@ -265,20 +272,15 @@ func (a *app) forwardingSettings(c *ui.Context) {
 				ui.Row(c).FillWidth().Gap(12).Children(func() {
 					ui.Text(c, "Local port").FontSize(12).Grow(1)
 					ui.TextInput(c.Key("forward-port"), &page.portText).Width(100).Height(28).Background(t.Surface).Disabled(s.LocalForwarding).Label("Local forwarding port").OnChange(func() {
-						port, err := strconv.Atoi(page.portText)
-						if err == nil && port >= 1024 && port <= 65535 {
+						if port, err := strconv.Atoi(page.portText); err == nil && validLocalPort(port) {
 							s.LocalPort = port
 							a.saveSettings()
 						}
 					})
 				})
-				key := s.LocalKey
-				if key == "" || (strings.HasPrefix(key, "cc-local-") && len(key) == 73) {
-					key = localproxy.DefaultKey
-				}
 				ui.Row(c).FillWidth().Children(func() {
 					ui.Text(c, "Local API key").FontSize(12).Grow(1)
-					ui.Text(c, key).FontSize(12).Selectable()
+					ui.Text(c, effectiveLocalKey(s.LocalKey)).FontSize(12).Selectable()
 				})
 				ui.Row(c).FillWidth().Children(func() {
 					ui.Text(c, "Keep running in the tray").FontSize(12).Grow(1)

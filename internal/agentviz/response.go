@@ -144,6 +144,22 @@ func (p *responseParser) openAIUsage(u object, chat bool) {
 	p.usage.CachedTokens = integer(obj(u[details])["cached_tokens"])
 	p.usage.totals()
 }
+func (p *responseParser) appendClipped(cur, add string) string {
+	if len(cur) < maxDisplayBytes {
+		return cur + add
+	}
+	p.clipped = true
+	return cur
+}
+
+func decodeJSONOrRaw(raw string) any {
+	var input any
+	if decode([]byte(raw), &input) == nil {
+		return input
+	}
+	return raw
+}
+
 func (p *responseParser) messageEvent(e object) {
 	idx := int(integer(e["index"]))
 	switch str(e["type"]) {
@@ -160,37 +176,19 @@ func (p *responseParser) messageEvent(e object) {
 			b = object{"type": "text", "text": ""}
 			p.blocks[idx] = b
 		}
-		key := ""
 		switch str(d["type"]) {
 		case "text_delta":
-			key = "text"
+			b["text"] = p.appendClipped(str(b["text"]), str(d["text"]))
 		case "thinking_delta":
-			key = "thinking"
+			b["thinking"] = p.appendClipped(str(b["thinking"]), str(d["thinking"]))
 		case "signature_delta":
-			key = "signature"
+			b["signature"] = p.appendClipped(str(b["signature"]), str(d["signature"]))
 		case "input_json_delta":
-			if len(p.arguments[idx]) < maxDisplayBytes {
-				p.arguments[idx] += str(d["partial_json"])
-			} else {
-				p.clipped = true
-			}
-			return
-		}
-		if key != "" {
-			if len(str(b[key])) < maxDisplayBytes {
-				b[key] = str(b[key]) + str(d[key])
-			} else {
-				p.clipped = true
-			}
+			p.arguments[idx] = p.appendClipped(p.arguments[idx], str(d["partial_json"]))
 		}
 	case "content_block_stop":
 		if text, ok := p.arguments[idx]; ok {
-			var input any
-			if decode([]byte(text), &input) == nil {
-				p.blocks[idx]["input"] = input
-			} else {
-				p.blocks[idx]["input"] = text
-			}
+			p.blocks[idx]["input"] = decodeJSONOrRaw(text)
 			delete(p.arguments, idx)
 		}
 	case "message_delta":
@@ -274,11 +272,7 @@ func (p *responseParser) chatEvent(e object) {
 			if name := str(fn["name"]); name != "" {
 				t["name"] = name
 			}
-			if len(str(t["arguments"])) < maxDisplayBytes {
-				t["arguments"] = str(t["arguments"]) + str(fn["arguments"])
-			} else {
-				p.clipped = true
-			}
+			t["arguments"] = p.appendClipped(str(t["arguments"]), str(fn["arguments"]))
 		}
 	}
 }
@@ -298,11 +292,7 @@ func (p *responseParser) finish() {
 			p.output = contentAtoms("assistant", p.chatText.String())
 			for _, i := range sortedKeys(p.chatTools) {
 				t := p.chatTools[i]
-				var input any
-				if decode([]byte(str(t["arguments"])), &input) != nil {
-					input = t["arguments"]
-				}
-				p.output = append(p.output, makeAtom("assistant", object{"type": "tool_use", "id": t["id"], "name": t["name"], "input": input}))
+				p.output = append(p.output, makeAtom("assistant", object{"type": "tool_use", "id": t["id"], "name": t["name"], "input": decodeJSONOrRaw(str(t["arguments"]))}))
 			}
 		}
 		return

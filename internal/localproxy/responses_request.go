@@ -140,25 +140,8 @@ func restoreAnthropicInput(input []any) ([]any, error) {
 }
 
 func responsesToMessages(body []byte, model provider.Model) ([]byte, bool, *responsesBridge, error) {
-	src, err := decodeObject(body)
-	if err != nil {
-		return nil, false, nil, err
-	}
-	stream, _ := src["stream"].(bool)
-	bridge := &responsesBridge{custom: map[string]bool{}}
 	fail := func(err error) ([]byte, bool, *responsesBridge, error) { return nil, false, nil, err }
-	// Client-only hints (store/include/cache keys/metadata) need no upstream state.
-	if err := validateResponsesUnsupported(src, "Messages bridge"); err != nil {
-		return fail(err)
-	}
-	cache, err := newBridgeCache(src, false)
-	if err != nil {
-		return fail(err)
-	}
-	if err := cache.validateResponses(src); err != nil {
-		return fail(err)
-	}
-	bridge.tools, err = normalizeResponsesTools(src, toolSearchOptions{replay: true})
+	src, stream, cache, bridge, err := prepareResponsesRequest(body, "Messages bridge", toolSearchOptions{replay: true})
 	if err != nil {
 		return fail(err)
 	}
@@ -262,28 +245,10 @@ func responsesToMessages(body []byte, model provider.Model) ([]byte, bool, *resp
 			tools = append(tools, converted)
 			search = true
 		case "function", "custom":
-			if name == "" {
-				return fail(errors.New("tool needs a name"))
-			}
-			converted := object{"name": name, "description": text(tool["description"])}
-			if tool["strict"] == true {
-				if !model.StructuredOutputs {
-					return fail(errors.New("model does not advertise strict tool schemas"))
-				}
-				converted["strict"] = true
-			}
-			if kind == "function" {
-				converted["input_schema"] = tool["parameters"]
-				if obj(tool["parameters"]) == nil {
-					return fail(errors.New("function parameters must be a JSON schema object"))
-				}
-			} else {
-				bridge.custom[name] = true
-				schema, desc, err := customToolSchemaAndDescription(tool)
-				if err != nil {
-					return fail(err)
-				}
-				converted["input_schema"], converted["description"] = schema, desc
+			var converted object
+			name, converted, err = mapResponsesFunctionOrCustomTool(tool, model, bridge, "input_schema", false)
+			if err != nil {
+				return fail(err)
 			}
 			tools = append(tools, converted)
 		default:
@@ -336,12 +301,9 @@ func responsesToMessages(body []byte, model provider.Model) ([]byte, bool, *resp
 		}
 		dst["tool_choice"] = mapped
 	}
-	input := array(src["input"])
-	if s, ok := src["input"].(string); ok {
-		input = []any{object{"role": "user", "content": s}}
-	}
-	if input == nil {
-		return fail(errors.New("input must be text or an array"))
+	input, err := responsesInputArray(src)
+	if err != nil {
+		return fail(err)
 	}
 	messages := []any{}
 	appendBlocks := func(role string, blocks []any) {

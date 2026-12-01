@@ -139,6 +139,148 @@ func writeSSEEvent(w http.ResponseWriter, kind string, value object) error {
 	return http.NewResponseController(w).Flush()
 }
 
+func anthropicMessageStart(id, model string, usage object) object {
+	if id == "" {
+		id = "msg_" + provider.RequestID()
+	}
+	if usage == nil {
+		usage = object{"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+	}
+	return object{
+		"message": object{
+			"id": id, "type": "message", "role": "assistant", "model": model,
+			"content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": usage,
+		},
+	}
+}
+
+func anthropicSignatureDelta(index int, signature string) object {
+	return object{"index": index, "delta": object{"type": "signature_delta", "signature": signature}}
+}
+
+func anthropicMessageDelta(stopReason, usage any) object {
+	return object{"delta": object{"stop_reason": stopReason, "stop_sequence": nil}, "usage": usage}
+}
+
+type responsesEmitter struct {
+	w         http.ResponseWriter
+	model     string
+	id        string
+	streaming bool
+	started   bool
+	sequence  int
+}
+
+func (e *responsesEmitter) send(kind string, value object) error {
+	if !e.streaming {
+		return nil
+	}
+	value["sequence_number"] = e.sequence
+	e.sequence++
+	return writeSSEEvent(e.w, kind, value)
+}
+
+func (e *responsesEmitter) snapshot(status string) object {
+	return responseSnapshot(e.id, e.model, status)
+}
+
+func (e *responsesEmitter) emitStart() error {
+	if err := e.send("response.created", object{"response": e.snapshot("in_progress")}); err != nil {
+		return err
+	}
+	return e.send("response.in_progress", object{"response": e.snapshot("in_progress")})
+}
+
+func responsesEmptyPart(refusal bool) object {
+	if refusal {
+		return object{"type": "refusal", "refusal": ""}
+	}
+	return object{"type": "output_text", "text": "", "annotations": []any{}}
+}
+
+func (e *responsesEmitter) emitMessagePartClose(outIdx int, itemID string, part object, suffix string) error {
+	isRefusal := text(part["type"]) == "refusal"
+	kind, field, full := "response.output_text", "text", text(part["text"])
+	if isRefusal {
+		kind, field, full = "response.refusal", "refusal", text(part["refusal"])
+	}
+	if suffix != "" {
+		if err := e.send(kind+".delta", object{"item_id": itemID, "output_index": outIdx, "content_index": 0, "delta": suffix}); err != nil {
+			return err
+		}
+	}
+	for i, annotation := range array(part["annotations"]) {
+		if err := e.send("response.output_text.annotation.added", object{
+			"item_id": itemID, "output_index": outIdx, "content_index": 0, "annotation_index": i, "annotation": annotation,
+		}); err != nil {
+			return err
+		}
+	}
+	doneFields := object{"item_id": itemID, "output_index": outIdx, "content_index": 0, field: full}
+	if !isRefusal {
+		annotations := part["annotations"]
+		if annotations == nil {
+			annotations = []any{}
+		}
+		doneFields["annotations"] = annotations
+	}
+	if err := e.send(kind+".done", doneFields); err != nil {
+		return err
+	}
+	return e.send("response.content_part.done", object{"item_id": itemID, "output_index": outIdx, "content_index": 0, "part": part})
+}
+
+func (e *responsesEmitter) emitToolItem(outIdx int, item object, field, eventPrefix string) error {
+	initial := cloneToolObject(item)
+	initial[field], initial["status"] = "", "in_progress"
+	if err := e.send("response.output_item.added", object{"output_index": outIdx, "item": initial}); err != nil {
+		return err
+	}
+	val := text(item[field])
+	if val != "" {
+		if err := e.send(eventPrefix+".delta", object{"item_id": item["id"], "output_index": outIdx, "delta": val}); err != nil {
+			return err
+		}
+	}
+	if err := e.send(eventPrefix+".done", object{"item_id": item["id"], "output_index": outIdx, field: val}); err != nil {
+		return err
+	}
+	return e.send("response.output_item.done", object{"output_index": outIdx, "item": item})
+}
+
+func (e *responsesEmitter) emitOutputItem(outIdx int, item object) error {
+	switch text(item["type"]) {
+	case "message":
+		part := obj(array(item["content"])[0])
+		isRefusal := text(part["type"]) == "refusal"
+		empty := responsesEmptyPart(isRefusal)
+		initial := object{"type": "message", "id": item["id"], "role": "assistant", "status": "in_progress", "content": []any{empty}}
+		if err := e.send("response.output_item.added", object{"output_index": outIdx, "item": initial}); err != nil {
+			return err
+		}
+		if err := e.send("response.content_part.added", object{"item_id": item["id"], "output_index": outIdx, "content_index": 0, "part": empty}); err != nil {
+			return err
+		}
+		full := text(part["text"])
+		if isRefusal {
+			full = text(part["refusal"])
+		}
+		if err := e.emitMessagePartClose(outIdx, text(item["id"]), part, full); err != nil {
+			return err
+		}
+		return e.send("response.output_item.done", object{"output_index": outIdx, "item": item})
+	case "function_call":
+		return e.emitToolItem(outIdx, item, "arguments", "response.function_call_arguments")
+	case "custom_tool_call":
+		return e.emitToolItem(outIdx, item, "input", "response.custom_tool_call_input")
+	default:
+		if err := e.send("response.output_item.added", object{"output_index": outIdx, "item": item}); err != nil {
+			return err
+		}
+		return e.send("response.output_item.done", object{"output_index": outIdx, "item": item})
+	}
+}
+
 var errSSEDone = errors.New("sse done")
 
 func readSSEObjects(r io.Reader, label string, stopOnDone bool, onEvent func(object) error) (bool, error) {
@@ -318,6 +460,239 @@ func buildChatAssistantMessage(texts []string, toolCalls []any, opaque, rtext st
 		msg["reasoning_text"] = rtext
 	}
 	return msg
+}
+
+type chatStreamMeta struct {
+	id              string
+	seenChunk       bool
+	finishReason    string
+	usage           object
+	reasoningText   strings.Builder
+	reasoningOpaque string
+}
+
+func (m *chatStreamMeta) applyChunk(c object) (object, error) {
+	ch, err := parseChatChunk(c)
+	if err != nil {
+		return nil, err
+	}
+	m.seenChunk = true
+	if ch.id != "" && m.id == "" {
+		m.id = ch.id
+	}
+	if ch.usage != nil {
+		m.usage = ch.usage
+	}
+	if ch.finishReason != "" {
+		m.finishReason = ch.finishReason
+	}
+	if ch.delta != nil {
+		if opaque := text(ch.delta["reasoning_opaque"]); opaque != "" {
+			m.reasoningOpaque = opaque
+		}
+		if rtext := text(ch.delta["reasoning_text"]); rtext != "" {
+			m.reasoningText.WriteString(rtext)
+		}
+	}
+	return ch.delta, nil
+}
+
+func (m *chatStreamMeta) endedUnexpectedly(done bool) bool {
+	return !m.seenChunk || (!done && m.finishReason == "")
+}
+
+func applyChatToolDelta(tc object, id, name *string, args *strings.Builder, lockIdentity bool) string {
+	if !lockIdentity {
+		if v := text(tc["id"]); v != "" {
+			*id = v
+		}
+	}
+	fn := obj(tc["function"])
+	if fn == nil {
+		return ""
+	}
+	if !lockIdentity {
+		if v := text(fn["name"]); v != "" {
+			*name += v
+		}
+	}
+	deltaArgs := text(fn["arguments"])
+	if deltaArgs != "" {
+		args.WriteString(deltaArgs)
+	}
+	return deltaArgs
+}
+
+func extractChatChoice(completion object, model, upstreamModel string) (msg object, finishReason, resolvedUpstream string, err error) {
+	if err := chatStreamError(completion); err != nil {
+		return nil, "", "", err
+	}
+	choices := array(completion["choices"])
+	if len(choices) == 0 {
+		return nil, "", "", errors.New("Chat Completions reply has no choices")
+	}
+	choice := obj(choices[0])
+	msg = obj(choice["message"])
+	if msg == nil {
+		return nil, "", "", errors.New("Chat Completions choice has no message")
+	}
+	if upstreamModel == "" {
+		upstreamModel = model
+	}
+	return msg, text(choice["finish_reason"]), upstreamModel, nil
+}
+
+func prepareMessagesRequest(body []byte, explicitCache bool) (object, bool, *bridgeCache, error) {
+	src, err := decodeObject(body)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	stream, _ := src["stream"].(bool)
+	if len(array(src["messages"])) == 0 {
+		return nil, false, nil, errors.New("messages must be a non-empty array")
+	}
+	if err := validateMessagesBridgeFeatures(src); err != nil {
+		return nil, false, nil, err
+	}
+	cache, err := newBridgeCache(src, true)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	if err := cache.validateMessages(src, explicitCache); err != nil {
+		return nil, false, nil, err
+	}
+	if !explicitCache {
+		removeMessagesCacheMarkers(src)
+	}
+	return src, stream, cache, nil
+}
+
+func normalizeMessageBlocks(message object, index int) (string, []any, error) {
+	role := text(message["role"])
+	switch role {
+	case "user", "assistant", "system", "developer":
+	default:
+		return "", nil, fmt.Errorf("messages[%d].role %q is unsupported; expected user, assistant, system or developer", index, role)
+	}
+	content := message["content"]
+	if s, ok := content.(string); ok {
+		content = []any{object{"type": "text", "text": s}}
+	}
+	blocks := array(content)
+	if blocks == nil {
+		return "", nil, errors.New("message content must be text or an array")
+	}
+	return role, blocks, nil
+}
+
+func copyNonReasoningSampling(dst, src object, model provider.Model) {
+	if model.Reasoning || len(model.ThinkingEfforts) > 0 {
+		return
+	}
+	for _, k := range []string{"temperature", "top_p"} {
+		if v, ok := src[k]; ok && v != nil {
+			dst[k] = v
+		}
+	}
+}
+
+func mapMessagesToolChoice(choice object, allowWebSearch bool, formatTool func(name string) object) (any, *bool, error) {
+	var mapped any
+	switch text(choice["type"]) {
+	case "auto", "none":
+		mapped = choice["type"]
+	case "any":
+		mapped = "required"
+	case "tool":
+		name := text(choice["name"])
+		if allowWebSearch && name == "web_search" {
+			mapped = object{"type": "web_search"}
+		} else {
+			if name == "" {
+				return nil, nil, errors.New("tool_choice tool requires a name")
+			}
+			mapped = formatTool(name)
+		}
+	default:
+		return nil, nil, errors.New("unsupported tool_choice")
+	}
+	var parallel *bool
+	if disabled, ok := choice["disable_parallel_tool_use"].(bool); ok {
+		v := !disabled
+		parallel = &v
+	}
+	return mapped, parallel, nil
+}
+
+func prepareResponsesRequest(body []byte, bridgeLabel string, toolOpts toolSearchOptions) (object, bool, *bridgeCache, *responsesBridge, error) {
+	src, err := decodeObject(body)
+	if err != nil {
+		return nil, false, nil, nil, err
+	}
+	stream, _ := src["stream"].(bool)
+	if err := validateResponsesUnsupported(src, bridgeLabel); err != nil {
+		return nil, false, nil, nil, err
+	}
+	cache, err := newBridgeCache(src, false)
+	if err != nil {
+		return nil, false, nil, nil, err
+	}
+	if err := cache.validateResponses(src); err != nil {
+		return nil, false, nil, nil, err
+	}
+	tools, err := normalizeResponsesTools(src, toolOpts)
+	if err != nil {
+		return nil, false, nil, nil, err
+	}
+	return src, stream, cache, &responsesBridge{custom: map[string]bool{}, tools: tools}, nil
+}
+
+func responsesInputArray(src object) ([]any, error) {
+	if s, ok := src["input"].(string); ok {
+		return []any{object{"role": "user", "content": s}}, nil
+	}
+	if input := array(src["input"]); input != nil {
+		return input, nil
+	}
+	return nil, errors.New("input must be text or an array")
+}
+
+func mapResponsesFunctionOrCustomTool(tool object, model provider.Model, bridge *responsesBridge, schemaKey string, normalizeSchema bool) (string, object, error) {
+	kind, name := text(tool["type"]), text(tool["name"])
+	if name == "" {
+		return "", nil, errors.New("tool needs a name")
+	}
+	out := object{"name": name}
+	if desc := text(tool["description"]); desc != "" || !normalizeSchema {
+		out["description"] = desc
+	}
+	if tool["strict"] == true {
+		if !model.StructuredOutputs {
+			return "", nil, errors.New("model does not advertise strict tool schemas")
+		}
+		out["strict"] = true
+	}
+	if kind == "function" {
+		if obj(tool["parameters"]) == nil {
+			return "", nil, errors.New("function parameters must be a JSON schema object")
+		}
+		if normalizeSchema {
+			out[schemaKey] = normalizeChatToolSchema(tool["parameters"])
+		} else {
+			out[schemaKey] = tool["parameters"]
+		}
+	} else {
+		bridge.custom[name] = true
+		schema, desc, err := customToolSchemaAndDescription(tool)
+		if err != nil {
+			return "", nil, err
+		}
+		out[schemaKey] = schema
+		if desc != "" || !normalizeSchema {
+			out["description"] = desc
+		}
+	}
+	return name, out, nil
 }
 
 func validateResponsesUnsupported(src object, bridge string) error {

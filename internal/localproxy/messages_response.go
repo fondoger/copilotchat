@@ -296,12 +296,7 @@ func (s *messagesStream) start(response object) error {
 		return nil
 	}
 	s.started = true
-	id := text(response["id"])
-	if id == "" {
-		id = "msg_" + provider.RequestID()
-	}
-	return s.send("message_start", object{"message": object{"id": id, "type": "message", "role": "assistant", "model": s.model,
-		"content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": messagesUsage(response)}})
+	return s.send("message_start", anthropicMessageStart(text(response["id"]), s.model, messagesUsage(response)))
 }
 
 func (s *messagesStream) block(key, kind string, initial object) (*messageBlock, error) {
@@ -402,7 +397,7 @@ func (s *messagesStream) item(index int, item object, done bool) error {
 		if err := s.fill(b, reasoningText(item)); err != nil {
 			return err
 		}
-		if err := s.send("content_block_delta", object{"index": b.index, "delta": object{"type": "signature_delta", "signature": reasoningSignature(item)}}); err != nil {
+		if err := s.send("content_block_delta", anthropicSignatureDelta(b.index, reasoningSignature(item))); err != nil {
 			return err
 		}
 		return s.closeBlock(b)
@@ -466,7 +461,7 @@ func (s *messagesStream) complete(response object) error {
 			return err
 		}
 	}
-	if err := s.send("message_delta", object{"delta": object{"stop_reason": stopReason(response, s.tools), "stop_sequence": nil}, "usage": messagesUsage(response)}); err != nil {
+	if err := s.send("message_delta", anthropicMessageDelta(stopReason(response, s.tools), messagesUsage(response))); err != nil {
 		return err
 	}
 	s.finished = true

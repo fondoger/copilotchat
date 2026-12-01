@@ -11,28 +11,10 @@ import (
 )
 
 func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, error) {
-	src, err := decodeObject(body)
+	src, stream, _, err := prepareMessagesRequest(body, false)
 	if err != nil {
 		return nil, false, err
 	}
-	stream, _ := src["stream"].(bool)
-	if len(array(src["messages"])) == 0 {
-		return nil, false, errors.New("messages must be a non-empty array")
-	}
-	if err := validateMessagesBridgeFeatures(src); err != nil {
-		return nil, false, err
-	}
-	cache, err := newBridgeCache(src, true)
-	if err != nil {
-		return nil, false, err
-	}
-	if err := cache.validateMessages(src, false); err != nil {
-		return nil, false, err
-	}
-	// Implicit prefix caching on Chat Completions benefits from stable wire
-	// shapes. Strip moving Anthropic cache_control markers after validation.
-	removeMessagesCacheMarkers(src)
-
 	loadedTools, err := resolveMessagesTools(src)
 	if err != nil {
 		return nil, false, err
@@ -56,20 +38,9 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, err
 
 	var inlineTools []any
 	for index, value := range array(src["messages"]) {
-		message := obj(value)
-		role := text(message["role"])
-		switch role {
-		case "user", "assistant", "system", "developer":
-		default:
-			return nil, false, fmt.Errorf("messages[%d].role %q is unsupported; expected user, assistant, system or developer", index, role)
-		}
-		content := message["content"]
-		if s, ok := content.(string); ok {
-			content = []any{object{"type": "text", "text": s}}
-		}
-		blocks := array(content)
-		if blocks == nil {
-			return nil, false, errors.New("message content must be text or an array")
+		role, blocks, err := normalizeMessageBlocks(obj(value), index)
+		if err != nil {
+			return nil, false, err
 		}
 
 		switch role {
@@ -200,13 +171,7 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, err
 		}
 		dst["max_tokens"] = n
 	}
-	if !model.Reasoning && len(model.ThinkingEfforts) == 0 {
-		for _, k := range []string{"temperature", "top_p"} {
-			if v, ok := src[k]; ok {
-				dst[k] = v
-			}
-		}
-	}
+	copyNonReasoningSampling(dst, src, model)
 	if stops := array(src["stop_sequences"]); len(stops) > 0 {
 		stopList := make([]string, 0, len(stops))
 		for _, s := range stops {
@@ -247,25 +212,16 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, err
 	}
 	if len(tools) > 0 {
 		dst["tools"] = tools
-	}
-	if choice := obj(src["tool_choice"]); choice != nil {
-		if len(tools) > 0 {
-			switch text(choice["type"]) {
-			case "auto", "none":
-				dst["tool_choice"] = choice["type"]
-			case "any":
-				dst["tool_choice"] = "required"
-			case "tool":
-				name := text(choice["name"])
-				if name == "" {
-					return nil, false, errors.New("tool_choice tool requires a name")
-				}
-				dst["tool_choice"] = object{"type": "function", "function": object{"name": name}}
-			default:
-				return nil, false, errors.New("unsupported tool_choice")
+		if choice := obj(src["tool_choice"]); choice != nil {
+			mapped, parallel, err := mapMessagesToolChoice(choice, false, func(name string) object {
+				return object{"type": "function", "function": object{"name": name}}
+			})
+			if err != nil {
+				return nil, false, err
 			}
-			if disabled, ok := choice["disable_parallel_tool_use"].(bool); ok {
-				dst["parallel_tool_calls"] = !disabled
+			dst["tool_choice"] = mapped
+			if parallel != nil {
+				dst["parallel_tool_calls"] = *parallel
 			}
 		}
 	}
@@ -375,22 +331,10 @@ func chatFinishToStopReason(finishReason string, hasTools, hasRefusal bool) stri
 }
 
 func chatCompletionToMessage(completion object, model, upstreamModel string) (object, error) {
-	if err := chatStreamError(completion); err != nil {
+	msg, finishReason, upstreamModel, err := extractChatChoice(completion, model, upstreamModel)
+	if err != nil {
 		return nil, err
 	}
-	choices := array(completion["choices"])
-	if len(choices) == 0 {
-		return nil, errors.New("Chat Completions reply has no choices")
-	}
-	choice := obj(choices[0])
-	msg := obj(choice["message"])
-	if msg == nil {
-		return nil, errors.New("Chat Completions choice has no message")
-	}
-	if upstreamModel == "" {
-		upstreamModel = model
-	}
-	finishReason := text(choice["finish_reason"])
 	content := []any{}
 	opaque := text(msg["reasoning_opaque"])
 	rtext := text(msg["reasoning_text"])
@@ -486,15 +430,10 @@ type chatToolAccum struct {
 }
 
 type chatAccumulator struct {
-	id              string
-	seenChunk       bool
-	finishReason    string
-	content         strings.Builder
-	refusal         strings.Builder
-	reasoningText   strings.Builder
-	reasoningOpaque string
-	toolCalls       map[int]*chatToolAccum
-	usage           object
+	chatStreamMeta
+	content   strings.Builder
+	refusal   strings.Builder
+	toolCalls map[int]*chatToolAccum
 }
 
 func newChatAccumulator() *chatAccumulator {
@@ -502,36 +441,17 @@ func newChatAccumulator() *chatAccumulator {
 }
 
 func (a *chatAccumulator) chunk(c object) error {
-	ch, err := parseChatChunk(c)
-	if err != nil {
+	delta, err := a.applyChunk(c)
+	if err != nil || delta == nil {
 		return err
 	}
-	a.seenChunk = true
-	if ch.id != "" && a.id == "" {
-		a.id = ch.id
-	}
-	if ch.usage != nil {
-		a.usage = ch.usage
-	}
-	if ch.finishReason != "" {
-		a.finishReason = ch.finishReason
-	}
-	if ch.delta == nil {
-		return nil
-	}
-	if s := text(ch.delta["content"]); s != "" {
+	if s := text(delta["content"]); s != "" {
 		a.content.WriteString(s)
 	}
-	if s := text(ch.delta["refusal"]); s != "" {
+	if s := text(delta["refusal"]); s != "" {
 		a.refusal.WriteString(s)
 	}
-	if s := text(ch.delta["reasoning_text"]); s != "" {
-		a.reasoningText.WriteString(s)
-	}
-	if s := text(ch.delta["reasoning_opaque"]); s != "" {
-		a.reasoningOpaque = s
-	}
-	for _, v := range array(ch.delta["tool_calls"]) {
+	for _, v := range array(delta["tool_calls"]) {
 		tc := obj(v)
 		idx := number(tc["index"])
 		acc := a.toolCalls[idx]
@@ -539,17 +459,7 @@ func (a *chatAccumulator) chunk(c object) error {
 			acc = &chatToolAccum{index: idx}
 			a.toolCalls[idx] = acc
 		}
-		if id := text(tc["id"]); id != "" {
-			acc.id = id
-		}
-		if fn := obj(tc["function"]); fn != nil {
-			if name := text(fn["name"]); name != "" {
-				acc.name += name
-			}
-			if args := text(fn["arguments"]); args != "" {
-				acc.args.WriteString(args)
-			}
-		}
+		applyChatToolDelta(tc, &acc.id, &acc.name, &acc.args, false)
 	}
 	return nil
 }
@@ -596,22 +506,17 @@ func (a *chatAccumulator) completion() object {
 }
 
 type chatMessagesStream struct {
+	chatStreamMeta
 	w                 http.ResponseWriter
 	model             string
 	upstreamModel     string
-	id                string
-	seenChunk         bool
 	started, finished bool
 	blocks            []*messageBlock
 	active            *messageBlock
 	thinkingBlock     *messageBlock
 	textBlock         *messageBlock
 	tools             map[int]*chatToolAccum
-	finishReason      string
 	hasRefusal        bool
-	usage             object
-	reasoningText     strings.Builder
-	reasoningOpaque   string
 	signatureEmitted  bool
 }
 
@@ -626,45 +531,21 @@ func (s *chatMessagesStream) send(kind string, value object) error {
 	return writeSSEEvent(s.w, kind, value)
 }
 
-func (s *chatMessagesStream) endedUnexpectedly(done bool) bool {
-	return !s.seenChunk || (!done && s.finishReason == "")
-}
-
 func (s *chatMessagesStream) ensureStarted() error {
 	if s.started {
 		return nil
 	}
 	s.started = true
-	id := s.id
-	if id == "" {
-		id = "msg_" + provider.RequestID()
-	}
-	return s.send("message_start", object{
-		"message": object{
-			"id":            id,
-			"type":          "message",
-			"role":          "assistant",
-			"model":         s.model,
-			"content":       []any{},
-			"stop_reason":   nil,
-			"stop_sequence": nil,
-			"usage":         object{"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
-		},
-	})
+	return s.send("message_start", anthropicMessageStart(s.id, s.model, nil))
 }
 
 func (s *chatMessagesStream) closeActive() error {
 	if s.active == nil || s.active.stopped {
 		return nil
 	}
-	// If closing the thinking block and we already received reasoning_opaque,
-	// attach the signature right before closing it.
 	if s.active == s.thinkingBlock && !s.signatureEmitted && (s.reasoningOpaque != "" || s.reasoningText.Len() > 0) {
 		sig := encodeChatReasoning(chatMessagesReasoningPrefix, s.upstreamModel, s.reasoningOpaque, s.reasoningText.String())
-		if err := s.send("content_block_delta", object{
-			"index": s.active.index,
-			"delta": object{"type": "signature_delta", "signature": sig},
-		}); err != nil {
+		if err := s.send("content_block_delta", anthropicSignatureDelta(s.active.index, sig)); err != nil {
 			return err
 		}
 		if s.reasoningOpaque != "" {
@@ -702,8 +583,6 @@ func (s *chatMessagesStream) openToolBlock(initial object) (*messageBlock, error
 	if err := s.ensureStarted(); err != nil {
 		return nil, err
 	}
-	// Close any non-tool block (thinking/text), but keep sibling tool_use blocks
-	// open so interleaved parallel tool_call deltas can stream by index.
 	if s.active != nil && s.active.kind != "tool_use" {
 		if err := s.closeActive(); err != nil {
 			return nil, err
@@ -737,29 +616,11 @@ func (s *chatMessagesStream) appendText(value string) error {
 }
 
 func (s *chatMessagesStream) chunk(c object) error {
-	ch, err := parseChatChunk(c)
-	if err != nil {
+	delta, err := s.applyChunk(c)
+	if err != nil || delta == nil {
 		return err
 	}
-	s.seenChunk = true
-	if ch.id != "" && s.id == "" {
-		s.id = ch.id
-	}
-	if ch.usage != nil {
-		s.usage = ch.usage
-	}
-	if ch.finishReason != "" {
-		s.finishReason = ch.finishReason
-	}
-	delta := ch.delta
-	if delta == nil {
-		return nil
-	}
-	if opaque := text(delta["reasoning_opaque"]); opaque != "" {
-		s.reasoningOpaque = opaque
-	}
 	if rtext := text(delta["reasoning_text"]); rtext != "" {
-		s.reasoningText.WriteString(rtext)
 		if s.thinkingBlock == nil || s.thinkingBlock.stopped {
 			b, err := s.openBlock("thinking", object{"type": "thinking", "thinking": ""})
 			if err != nil {
@@ -790,26 +651,7 @@ func (s *chatMessagesStream) chunk(c object) error {
 			acc = &chatToolAccum{index: idx}
 			s.tools[idx] = acc
 		}
-		// Keep tool identity stable once published to the client.
-		if !acc.started {
-			if id := text(tc["id"]); id != "" {
-				acc.id = id
-			}
-		}
-		var newArgs string
-		if fn := obj(tc["function"]); fn != nil {
-			if !acc.started {
-				if name := text(fn["name"]); name != "" {
-					acc.name += name
-				}
-			}
-			if args := text(fn["arguments"]); args != "" {
-				acc.args.WriteString(args)
-				newArgs = args
-			}
-		}
-		// Wait until arguments begin (or finish) before announcing a tool_use
-		// block so split name/id preamble chunks complete before publication.
+		newArgs := applyChatToolDelta(tc, &acc.id, &acc.name, &acc.args, acc.started)
 		if !acc.started && acc.name != "" && acc.args.Len() > 0 {
 			if acc.id == "" {
 				acc.id = "toolu_" + provider.RequestID()
@@ -818,8 +660,7 @@ func (s *chatMessagesStream) chunk(c object) error {
 			if err != nil {
 				return err
 			}
-			acc.started = true
-			acc.block = b
+			acc.started, acc.block = true, b
 			if err := s.delta(b, acc.args.String()); err != nil {
 				return err
 			}
@@ -836,11 +677,9 @@ func (s *chatMessagesStream) finish() error {
 	if err := s.ensureStarted(); err != nil {
 		return err
 	}
-	// Close any non-tool active block before finalizing tool blocks.
 	if err := s.closeActive(); err != nil {
 		return err
 	}
-	// Emit any buffered tool calls and close open tool blocks in index order.
 	hasTools := false
 	for _, k := range orderedInts(s.tools) {
 		acc := s.tools[k]
@@ -878,19 +717,13 @@ func (s *chatMessagesStream) finish() error {
 			return err
 		}
 	}
-	// Gemini frequently emits reasoning_opaque without reasoning_text, or only
-	// on the final chunk after text/tool deltas. Emit a signed thinking block so
-	// Claude Code preserves and replays reasoning_opaque on the next turn.
 	if s.reasoningOpaque != "" && !s.signatureEmitted {
 		b, err := s.openBlock("thinking", object{"type": "thinking", "thinking": ""})
 		if err != nil {
 			return err
 		}
 		sig := encodeChatReasoning(chatMessagesReasoningPrefix, s.upstreamModel, s.reasoningOpaque, s.reasoningText.String())
-		if err := s.send("content_block_delta", object{
-			"index": b.index,
-			"delta": object{"type": "signature_delta", "signature": sig},
-		}); err != nil {
+		if err := s.send("content_block_delta", anthropicSignatureDelta(b.index, sig)); err != nil {
 			return err
 		}
 		s.signatureEmitted = true
@@ -898,10 +731,7 @@ func (s *chatMessagesStream) finish() error {
 			return err
 		}
 	}
-	if err := s.send("message_delta", object{
-		"delta": object{"stop_reason": chatFinishToStopReason(s.finishReason, hasTools, s.hasRefusal), "stop_sequence": nil},
-		"usage": chatToMessagesUsage(s.usage),
-	}); err != nil {
+	if err := s.send("message_delta", anthropicMessageDelta(chatFinishToStopReason(s.finishReason, hasTools, s.hasRefusal), chatToMessagesUsage(s.usage))); err != nil {
 		return err
 	}
 	s.finished = true
@@ -915,58 +745,41 @@ func (s *chatMessagesStream) emitCompleteMessage(message object) error {
 	}
 	for _, v := range array(message["content"]) {
 		block := obj(v)
-		switch text(block["type"]) {
+		kind := text(block["type"])
+		var initial object
+		var body string
+		switch kind {
 		case "thinking":
-			b, err := s.openBlock("thinking", object{"type": "thinking", "thinking": ""})
-			if err != nil {
-				return err
-			}
-			if t := text(block["thinking"]); t != "" {
-				if err := s.delta(b, t); err != nil {
-					return err
-				}
-			}
+			initial, body = object{"type": "thinking", "thinking": ""}, text(block["thinking"])
+		case "text":
+			initial, body = object{"type": "text", "text": ""}, text(block["text"])
+		case "tool_use":
+			initial = object{"type": "tool_use", "id": block["id"], "name": block["name"], "input": object{}}
+			encoded, _ := json.Marshal(block["input"])
+			body = string(encoded)
+		default:
+			continue
+		}
+		b, err := s.openBlock(kind, initial)
+		if err != nil {
+			return err
+		}
+		if err := s.delta(b, body); err != nil {
+			return err
+		}
+		if kind == "thinking" {
 			if sig := text(block["signature"]); sig != "" {
-				if err := s.send("content_block_delta", object{
-					"index": b.index,
-					"delta": object{"type": "signature_delta", "signature": sig},
-				}); err != nil {
+				if err := s.send("content_block_delta", anthropicSignatureDelta(b.index, sig)); err != nil {
 					return err
 				}
 				s.signatureEmitted = true
 			}
-			if err := s.closeActive(); err != nil {
-				return err
-			}
-		case "text":
-			b, err := s.openBlock("text", object{"type": "text", "text": ""})
-			if err != nil {
-				return err
-			}
-			if err := s.delta(b, text(block["text"])); err != nil {
-				return err
-			}
-			if err := s.closeActive(); err != nil {
-				return err
-			}
-		case "tool_use":
-			b, err := s.openBlock("tool_use", object{"type": "tool_use", "id": block["id"], "name": block["name"], "input": object{}})
-			if err != nil {
-				return err
-			}
-			encoded, _ := json.Marshal(block["input"])
-			if err := s.delta(b, string(encoded)); err != nil {
-				return err
-			}
-			if err := s.closeActive(); err != nil {
-				return err
-			}
+		}
+		if err := s.closeActive(); err != nil {
+			return err
 		}
 	}
-	if err := s.send("message_delta", object{
-		"delta": object{"stop_reason": message["stop_reason"], "stop_sequence": nil},
-		"usage": message["usage"],
-	}); err != nil {
+	if err := s.send("message_delta", anthropicMessageDelta(message["stop_reason"], message["usage"])); err != nil {
 		return err
 	}
 	s.finished = true

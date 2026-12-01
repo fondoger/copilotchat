@@ -38,6 +38,42 @@ var claudeModelDefaults = []struct{ key, label, hint string }{
 	{"CLAUDE_CODE_SUBAGENT_MODEL", "Subagent Model", "Recommended: Not set. Subagents select a Sonnet or Haiku level model based on the task. When set, this model is the fallback for subagent requests."},
 }
 
+type agentMeta struct{ file, instructions, restart string }
+
+func agentInfo(agent string) agentMeta {
+	switch agent {
+	case agentconfig.ClaudeDesktop:
+		return agentMeta{
+			file:         "Claude Desktop gateway configuration (JSON)",
+			instructions: "Apply this JSON to Claude Desktop's gateway configuration, then restart Claude Desktop. Models are discovered from this profile's API.",
+			restart:      "Restart Claude Desktop to use this configuration.",
+		}
+	case agentconfig.Codex:
+		return agentMeta{
+			file:         "~/.codex/config.toml",
+			instructions: "Merge into config.toml. The model catalog is maintained automatically; restart Codex after model changes.",
+			restart:      "Restart Codex CLI or ChatGPT Desktop to use this configuration.",
+		}
+	default:
+		return agentMeta{
+			file:         "~/.claude/settings.json",
+			instructions: "Merge env, modelPicker and modelSettings into settings.json, and merge permissions.defaultMode without replacing other permission rules. Not set omits the mode; Apply removes any existing defaultMode. Restart Claude Code, then choose a model with /model.",
+			restart:      "Restart Claude Code CLI to use this configuration.",
+		}
+	}
+}
+
+func claudeKeysForAgent(agent string) []string {
+	if agent != agentconfig.ClaudeDesktop {
+		return agentconfig.ClaudeModelVariables
+	}
+	keys := make([]string, 0, len(claudeModelDefaults))
+	for _, choice := range claudeModelDefaults {
+		keys = append(keys, choice.key)
+	}
+	return keys
+}
+
 func setupSelect(c *ui.Context, key, label string, value *string, options []setupOption, changed func()) {
 	text := "Choose " + label
 	for _, option := range options {
@@ -156,14 +192,7 @@ func (a *app) agentConfiguration(p *store.ForwardProfile, agent string) (string,
 	}
 	if agent == agentconfig.ClaudeCode || agent == agentconfig.ClaudeDesktop {
 		o.ClaudeDefaults = a.claudeDefaults(p)
-		keys := agentconfig.ClaudeModelVariables
-		if agent == agentconfig.ClaudeDesktop {
-			keys = nil
-			for _, choice := range claudeModelDefaults {
-				keys = append(keys, choice.key)
-			}
-		}
-		for _, key := range keys {
+		for _, key := range claudeKeysForAgent(agent) {
 			model := o.ClaudeDefaults[key]
 			if model.Model.ID != "" && !agentconfig.Compatible(model.Model, agent) {
 				return "", fmt.Errorf("%s is unavailable. Choose another model or Not set", key)
@@ -203,13 +232,7 @@ func (a *app) applyAgentConfiguration(agent, config string) {
 				a.agentSetup.notice = "Apply failed: " + err.Error()
 				return
 			}
-			restart := "Restart Claude Code CLI to use this configuration."
-			if agent == agentconfig.ClaudeDesktop {
-				restart = "Restart Claude Desktop to use this configuration."
-			} else if agent == agentconfig.Codex {
-				restart = "Restart Codex CLI or ChatGPT Desktop to use this configuration."
-			}
-			a.agentSetup.notice = "Applied to " + result.Path + ". " + restart
+			a.agentSetup.notice = "Applied to " + result.Path + ". " + agentInfo(agent).restart
 			if result.BackupPath != "" {
 				a.agentSetup.notice += " Backup: " + result.BackupPath
 			}
@@ -260,14 +283,7 @@ func (a *app) agentConfigurationSettings(c *ui.Context, p *store.ForwardProfile)
 				d := setupDisclosure(c, "model-defaults", "Model defaults", &s.defaultsOpen)
 				d.Panel(func() {
 					ui.Column(c).FillWidth().Gap(6).Children(func() {
-						keys := agentconfig.ClaudeModelVariables
-						if agent == agentconfig.ClaudeDesktop {
-							keys = nil
-							for _, choice := range claudeModelDefaults {
-								keys = append(keys, choice.key)
-							}
-						}
-						for _, key := range keys {
+						for _, key := range claudeKeysForAgent(agent) {
 							label, hint := key, ""
 							for _, choice := range claudeModelDefaults {
 								if choice.key == key {
@@ -339,15 +355,7 @@ func (a *app) agentConfigurationSettings(c *ui.Context, p *store.ForwardProfile)
 			ui.Text(c, "Uses provider name OpenAI when enabled; Copilot Chat Proxy otherwise.").FontSize(11).TextColor(t.TextMuted)
 		}
 		config, err := a.agentConfiguration(p, agent)
-		file := "~/.claude/settings.json"
-		instructions := "Merge env, modelPicker and modelSettings into settings.json, and merge permissions.defaultMode without replacing other permission rules. Not set omits the mode; Apply removes any existing defaultMode. Restart Claude Code, then choose a model with /model."
-		if agent == agentconfig.ClaudeDesktop {
-			file = "Claude Desktop gateway configuration (JSON)"
-			instructions = "Apply this JSON to Claude Desktop's gateway configuration, then restart Claude Desktop. Models are discovered from this profile's API."
-		} else if agent == agentconfig.Codex {
-			file = "~/.codex/config.toml"
-			instructions = "Merge into config.toml. The model catalog is maintained automatically; restart Codex after model changes."
-		}
+		info := agentInfo(agent)
 		ui.Column(c).FillWidth().Gap(4).BorderWidth(1, 0, 1, 0).BorderColor(t.Border).PaddingY(8).Children(func() {
 			var disclosure ui.CollapsibleParts
 			ui.Row(c).FillWidth().Gap(8).Children(func() {
@@ -360,12 +368,12 @@ func (a *app) agentConfigurationSettings(c *ui.Context, p *store.ForwardProfile)
 				}
 				ui.Button(c, applyLabel).Height(28).FontSize(12).Label("Apply configuration").Disabled(err != nil || s.applying).OnClick(func() { a.applyAgentConfiguration(agent, config) })
 			})
-			ui.Text(c, file).FontSize(11).Selectable().TextColor(t.TextMuted)
+			ui.Text(c, info.file).FontSize(11).Selectable().TextColor(t.TextMuted)
 			if err != nil {
 				ui.Text(c, err.Error()).FontSize(11).TextColor(t.TextMuted)
 			} else {
 				disclosure.Panel(func() {
-					ui.Text(c, instructions).FontSize(11).TextColor(t.TextMuted)
+					ui.Text(c, info.instructions).FontSize(11).TextColor(t.TextMuted)
 					// Text grows with the configuration; it introduces no nested scroll.
 					ui.Text(c.Key("agent-config"), config).Font("monospace").FontSize(11).Selectable().Label("Generated agent configuration").FillWidth().Padding(10).Radius(5).Background(t.Surface)
 				})

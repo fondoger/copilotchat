@@ -1,13 +1,11 @@
 package store
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -35,7 +33,7 @@ type ProviderCatalog struct {
 }
 
 func (s *Store) providerCatalogPath(providerID string) string {
-	return filepath.Join(s.dir, "provider-catalogs", fmt.Sprintf("%x.json", sha256.Sum256([]byte(providerID))))
+	return s.hashedSubpath("provider-catalogs", providerID)
 }
 
 // LoadProviderCatalog reports missing or invalid caches without changing state.
@@ -91,11 +89,10 @@ func (s *Store) SaveProviderCatalog(catalog ProviderCatalog) error {
 	if len(data)+1 > maxProviderCatalogBytes {
 		return errors.New("provider catalog exceeds size limit")
 	}
-	path := s.providerCatalogPath(catalog.ProviderID)
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return fmt.Errorf("create provider catalog directory: %w", err)
+	if err := saveSnapshotFile(s.providerCatalogPath(catalog.ProviderID), data); err != nil {
+		return fmt.Errorf("save provider catalog: %w", err)
 	}
-	return writeSnapshot(filepath.Dir(path), path, data)
+	return nil
 }
 
 func (s *Store) DeleteProviderCatalog(providerID string) error {

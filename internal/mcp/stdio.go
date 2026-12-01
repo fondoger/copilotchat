@@ -123,12 +123,7 @@ func (t *stdioTransport) request(ctx context.Context, method string, params any)
 		}
 		return responseResult(r.message)
 	case <-ctx.Done():
-		// Cancellation is best effort and uses a fresh, short-lived context.
-		go func() {
-			cancelCtx, cancel := context.WithTimeout(context.Background(), time.Second)
-			defer cancel()
-			_ = t.notify(cancelCtx, "notifications/cancelled", map[string]any{"requestId": json.RawMessage(id), "reason": "client request cancelled"})
-		}()
+		sendCancelNotification(t.notify, id)
 		return nil, ctx.Err()
 	case <-t.done:
 		return nil, t.terminalError()
@@ -140,12 +135,9 @@ func (t *stdioTransport) notify(ctx context.Context, method string, params any) 
 }
 
 func (t *stdioTransport) send(ctx context.Context, message rpcMessage) error {
-	data, err := json.Marshal(message)
+	data, err := marshalRPCMessage(message)
 	if err != nil {
 		return err
-	}
-	if len(data) > maxMessageBytes {
-		return errors.New("MCP request exceeds 32 MiB")
 	}
 	w := stdioWrite{data: append(data, '\n'), done: make(chan error, 1)}
 	select {
@@ -198,11 +190,12 @@ func (t *stdioTransport) readLoop() {
 			return
 		}
 		if message.Method != "" {
-			if len(message.ID) != 0 && string(message.ID) != "null" {
-				// This client advertises no sampling, elicitation, or roots
-				// capabilities. Reply explicitly rather than leaving the server
-				// waiting for an unsupported client feature.
-				go t.answerServerRequest(message)
+			if reply, ok := serverRequestReply(message); ok {
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					defer cancel()
+					_ = t.send(ctx, reply)
+				}()
 			}
 			continue
 		}
@@ -225,18 +218,6 @@ func (t *stdioTransport) readLoop() {
 		err = fmt.Errorf("%w; stderr: %s", err, detail)
 	}
 	t.stop(fmt.Errorf("MCP server disconnected: %w", err))
-}
-
-func (t *stdioTransport) answerServerRequest(message rpcMessage) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	response := rpcMessage{JSONRPC: "2.0", ID: message.ID}
-	if message.Method == "ping" {
-		response.Result = json.RawMessage(`{}`)
-	} else {
-		response.Error = &RPCError{Code: -32601, Message: "Client method not supported"}
-	}
-	_ = t.send(ctx, response)
 }
 
 func (t *stdioTransport) terminalError() error {
