@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 )
 
 // writeToolSearchResponse keeps the native Responses transport: an upstream SSE
@@ -23,27 +22,20 @@ func writeToolSearchResponse(w http.ResponseWriter, response *http.Response, c *
 		_, _ = io.Copy(w, io.LimitReader(response.Body, MaxBody))
 		return
 	}
-	if strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream") {
+	if isEventStream(response) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(response.StatusCode)
 		s := toolSearchResponseStream{w: w, context: c, ids: map[string]string{}, indexes: map[string]string{}}
 		if err := s.write(response.Body); err != nil && !s.writeFailed {
 			// The headers may already have been sent. Report invalid arguments or
 			// malformed upstream frames as a diagnostic SSE event, not HTTP JSON.
-			data, _ := json.Marshal(object{"type": "error", "code": "tool_search_response_error", "message": err.Error()})
-			_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", data)
-			_ = http.NewResponseController(w).Flush()
+			_ = writeSSEEvent(w, "error", object{"code": "tool_search_response_error", "message": err.Error()})
 		}
 		return
 	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, MaxBody+1))
-	if err != nil || len(data) > MaxBody {
-		writeResponsesError(w, http.StatusBadGateway, "Could not read Responses reply")
-		return
-	}
-	body, err := decodeObject(data)
-	if err != nil {
-		writeResponsesError(w, http.StatusBadGateway, "Provider returned invalid Responses JSON")
+	body, errMsg := readUpstreamJSON(response, "Responses")
+	if errMsg != "" {
+		writeResponsesError(w, http.StatusBadGateway, errMsg)
 		return
 	}
 	if err := restoreToolSearchResponse(body, c); err != nil {

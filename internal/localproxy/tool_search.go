@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 )
 
@@ -420,9 +421,8 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 }
 
 func cloneToolObject(src object) object {
-	dst := object{}
-	for k, v := range src {
-		dst[k] = v
+	if src == nil {
+		return object{}
 	}
-	return dst
+	return maps.Clone(src)
 }

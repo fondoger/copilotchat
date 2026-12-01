@@ -8,43 +8,23 @@ import (
 )
 
 func convertMessagesToolAddition(block object, model provider.Model) (object, error) {
-	wrapper := obj(block["tool"])
-	definition := obj(wrapper["definition"])
-	if wrapper["type"] != "tool_definition" || definition == nil {
-		return nil, errors.New("tool_addition requires a tool_definition")
-	}
-	if v, exists := definition["defer_loading"]; exists && v != false {
-		return nil, errors.New("tool_addition requires an immediately available tool")
-	}
-	if definition["allowed_callers"] != nil {
-		return nil, errors.New("tool allowed_callers is not supported by the Responses bridge")
+	definition, err := extractToolAddition(block, "Responses bridge")
+	if err != nil {
+		return nil, err
 	}
 	return messagesFunctionTool(definition, model)
 }
 
 func messagesFunctionTool(tool object, model provider.Model) (object, error) {
-	if kind := text(tool["type"]); kind != "" && kind != "custom" {
-		return nil, fmt.Errorf("server tool %q is not supported by the Responses bridge; use client-side tools", kind)
-	}
-	if text(tool["name"]) == "" {
-		return nil, errors.New("tool name is required")
+	name, strict, err := validateMessagesFunctionTool(tool, model, "Responses bridge")
+	if err != nil {
+		return nil, err
 	}
 	schema := tool["input_schema"]
 	if schema == nil {
 		schema = object{"type": "object", "properties": object{}}
 	}
-	strict := false
-	if value, exists := tool["strict"]; exists {
-		var ok bool
-		strict, ok = value.(bool)
-		if !ok {
-			return nil, errors.New("tool strict must be a boolean")
-		}
-	}
-	if strict && !model.StructuredOutputs {
-		return nil, errors.New("model does not advertise strict tool schemas")
-	}
-	mapped := object{"type": "function", "name": tool["name"], "parameters": schema, "strict": strict}
+	mapped := object{"type": "function", "name": name, "parameters": schema, "strict": strict}
 	if v, ok := tool["description"]; ok {
 		mapped["description"] = v
 	}

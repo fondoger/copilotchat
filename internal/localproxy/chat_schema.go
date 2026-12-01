@@ -1,11 +1,6 @@
 package localproxy
 
 import (
-	"bufio"
-	"bytes"
-	"compress/zlib"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"io"
 	"slices"
@@ -15,7 +10,6 @@ import (
 const (
 	chatMessagesReasoningPrefix  = "copilotchat-chat:"
 	chatResponsesReasoningPrefix = "copilotchat-chat-v1:"
-	chatReasoningZlib            = "z1:"
 )
 
 func encodeChatReasoning(prefix, modelID, opaque, rtext string) string {
@@ -29,44 +23,13 @@ func encodeChatReasoning(prefix, modelID, opaque, rtext string) string {
 	if rtext != "" {
 		payload["text"] = rtext
 	}
-	data, _ := json.Marshal(payload)
-	var compressed bytes.Buffer
-	writer, _ := zlib.NewWriterLevel(&compressed, zlib.HuffmanOnly)
-	_, _ = writer.Write(data)
-	_ = writer.Close()
-	if len(chatReasoningZlib)+base64.RawStdEncoding.EncodedLen(compressed.Len()) < base64.RawStdEncoding.EncodedLen(len(data)) {
-		return prefix + chatReasoningZlib + base64.RawStdEncoding.EncodeToString(compressed.Bytes())
-	}
-	return prefix + base64.RawStdEncoding.EncodeToString(data)
+	return encodeZlibEnvelope(prefix, payload)
 }
 
 func decodeChatReasoning(prefix, expectedModel, encoded string) (opaque, rtext string, ok bool, err error) {
-	body, matched := strings.CutPrefix(encoded, prefix)
-	if !matched {
-		return "", "", false, nil
-	}
-	body, compressed := strings.CutPrefix(body, chatReasoningZlib)
-	data, err := base64.RawStdEncoding.DecodeString(body)
-	if err != nil {
-		return "", "", true, errors.New("invalid Chat Completions reasoning signature")
-	}
-	if compressed {
-		reader, err := zlib.NewReader(bytes.NewReader(data))
-		if err != nil {
-			return "", "", true, errors.New("invalid Chat Completions reasoning signature")
-		}
-		defer reader.Close()
-		data, err = io.ReadAll(io.LimitReader(reader, MaxBody+1))
-		if err != nil {
-			return "", "", true, errors.New("invalid Chat Completions reasoning signature")
-		}
-		if len(data) > MaxBody {
-			return "", "", true, errors.New("Chat Completions reasoning signature exceeds 32 MiB")
-		}
-	}
-	item, err := decodeObject(data)
-	if err != nil {
-		return "", "", true, errors.New("invalid Chat Completions reasoning state")
+	item, matched, err := decodeZlibEnvelope(prefix, "Chat Completions reasoning signature", encoded)
+	if !matched || err != nil {
+		return "", "", matched, err
 	}
 	if origin := text(item["model"]); origin != "" && expectedModel != "" && origin != expectedModel {
 		return "", "", false, nil
@@ -208,11 +171,7 @@ func normalizeSchemaNode(v any) object {
 			if !ok || name == "" || seen[name] {
 				continue
 			}
-			if props != nil {
-				if _, declared := props[name]; !declared {
-					continue
-				}
-			} else {
+			if _, declared := props[name]; !declared {
 				continue
 			}
 			seen[name] = true
@@ -231,62 +190,11 @@ func normalizeSchemaNode(v any) object {
 }
 
 func readChatEvents(r io.Reader, onChunk func(object) error) (bool, error) {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 4096), MaxBody)
-	var data []string
-	size := 0
-	done := false
-	dispatch := func() error {
-		if len(data) == 0 {
-			return nil
-		}
-		payload := strings.Join(data, "\n")
-		data, size = nil, 0
-		if strings.TrimSpace(payload) == "[DONE]" {
-			done = true
-			return nil
-		}
-		chunk, err := decodeObject([]byte(payload))
-		if err != nil {
-			return errors.New("Provider returned invalid Chat Completions SSE JSON")
-		}
-		return onChunk(chunk)
-	}
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			if err := dispatch(); err != nil {
-				return false, err
-			}
-			if done {
-				return true, nil
-			}
-			continue
-		}
-		if strings.HasPrefix(line, "data:") {
-			line = strings.TrimPrefix(line, "data:")
-			line = strings.TrimPrefix(line, " ")
-			size += len(line)
-			if size > MaxBody {
-				return false, errors.New("Chat Completions SSE event exceeds 32 MiB")
-			}
-			data = append(data, line)
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return false, err
-	}
-	if err := dispatch(); err != nil {
-		return false, err
-	}
-	return done, nil
+	return readSSEObjects(r, "Chat Completions", true, onChunk)
 }
 
 func chatToMessagesUsage(u object) object {
-	prompt := max(0, number(u["prompt_tokens"]))
-	cached := max(0, number(obj(u["prompt_tokens_details"])["cached_tokens"]))
-	cached = min(cached, prompt)
-	output := max(0, number(u["completion_tokens"]))
+	prompt, cached, output := chatUsageCounts(u)
 	return object{
 		"input_tokens":                prompt - cached,
 		"output_tokens":               output,
@@ -296,10 +204,7 @@ func chatToMessagesUsage(u object) object {
 }
 
 func chatToResponsesUsage(u object) object {
-	prompt := max(0, number(u["prompt_tokens"]))
-	cached := max(0, number(obj(u["prompt_tokens_details"])["cached_tokens"]))
-	cached = min(cached, prompt)
-	output := max(0, number(u["completion_tokens"]))
+	prompt, cached, output := chatUsageCounts(u)
 	reasoning := max(0, number(obj(u["completion_tokens_details"])["reasoning_tokens"]))
 	if reasoning == 0 {
 		reasoning = max(0, number(u["reasoning_tokens"]))

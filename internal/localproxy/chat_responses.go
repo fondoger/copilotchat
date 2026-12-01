@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -21,13 +20,8 @@ func responsesToChatRequest(body []byte, model provider.Model) ([]byte, bool, *r
 	bridge := &responsesBridge{custom: map[string]bool{}}
 	fail := func(err error) ([]byte, bool, *responsesBridge, error) { return nil, false, nil, err }
 
-	for _, key := range []string{"previous_response_id", "conversation", "context_management", "max_tool_calls"} {
-		if src[key] != nil {
-			return fail(fmt.Errorf("Responses %s is not supported by the Chat Completions bridge", key))
-		}
-	}
-	if src["background"] == true || text(src["truncation"]) == "auto" {
-		return fail(errors.New("background execution and automatic truncation are not supported by the Chat Completions bridge"))
+	if err := validateResponsesUnsupported(src, "Chat Completions bridge"); err != nil {
+		return fail(err)
 	}
 	cache, err := newBridgeCache(src, false)
 	if err != nil {
@@ -118,17 +112,13 @@ func responsesToChatRequest(body []byte, model provider.Model) ([]byte, bool, *r
 				fn["parameters"] = normalizeChatToolSchema(tool["parameters"])
 			} else {
 				bridge.custom[name] = true
-				fn["parameters"] = object{
-					"type":                 "object",
-					"properties":           object{"input": object{"type": "string"}},
-					"required":             []string{"input"},
-					"additionalProperties": false,
+				schema, desc, err := customToolSchemaAndDescription(tool)
+				if err != nil {
+					return fail(err)
 				}
-				if format := obj(tool["format"]); format != nil && text(format["type"]) != "text" {
-					if text(format["type"]) != "grammar" || !slices.Contains([]string{"lark", "regex"}, text(format["syntax"])) {
-						return fail(errors.New("unsupported custom tool format"))
-					}
-					fn["description"] = text(tool["description"]) + "\nReturn the raw tool input in the input string. Input format (" + text(format["syntax"]) + "):\n" + text(format["definition"])
+				fn["parameters"] = schema
+				if desc != "" {
+					fn["description"] = desc
 				}
 			}
 			if names[name] {
@@ -199,24 +189,7 @@ func responsesToChatRequest(body []byte, model provider.Model) ([]byte, bool, *r
 		if len(asstTexts) == 0 && len(asstTools) == 0 && asstOpaque == "" && asstRText == "" {
 			return
 		}
-		msg := object{"role": "assistant"}
-		if len(asstTexts) > 0 {
-			msg["content"] = strings.Join(asstTexts, "\n\n")
-		} else if len(asstTools) > 0 {
-			msg["content"] = nil
-		} else {
-			msg["content"] = ""
-		}
-		if len(asstTools) > 0 {
-			msg["tool_calls"] = asstTools
-		}
-		if asstOpaque != "" {
-			msg["reasoning_opaque"] = asstOpaque
-		}
-		if asstRText != "" {
-			msg["reasoning_text"] = asstRText
-		}
-		messages = append(messages, msg)
+		messages = append(messages, buildChatAssistantMessage(asstTexts, asstTools, asstOpaque, asstRText))
 		for id := range currentTurnCalls {
 			pending[id] = true
 			delete(currentTurnCalls, id)
@@ -481,6 +454,17 @@ func chatReasoningResponseItem(respID, upstreamModel, opaque, rtext string) obje
 	}
 }
 
+func chatResponsesStatus(finishReason string) (status string, incomplete any) {
+	switch finishReason {
+	case "length":
+		return "incomplete", object{"reason": "max_output_tokens"}
+	case "content_filter":
+		return "incomplete", object{"reason": "content_filter"}
+	default:
+		return "completed", nil
+	}
+}
+
 func chatCompletionToResponse(completion object, model, upstreamModel string, bridge *responsesBridge) (object, error) {
 	if err := chatStreamError(completion); err != nil {
 		return nil, err
@@ -499,16 +483,7 @@ func chatCompletionToResponse(completion object, model, upstreamModel string, br
 	}
 	respID := responsesID(completion)
 	finish := text(choice["finish_reason"])
-	status := "completed"
-	var incomplete any
-	switch finish {
-	case "length":
-		status = "incomplete"
-		incomplete = object{"reason": "max_output_tokens"}
-	case "content_filter":
-		status = "incomplete"
-		incomplete = object{"reason": "content_filter"}
-	}
+	status, incomplete := chatResponsesStatus(finish)
 
 	output := []any{}
 	opaque := text(msg["reasoning_opaque"])
@@ -563,58 +538,10 @@ func chatCompletionToResponse(completion object, model, upstreamModel string, br
 }
 
 func writeChatResponsesResponse(w http.ResponseWriter, response *http.Response, model, upstreamModel string, stream bool, bridge *responsesBridge) {
-	w.Header().Set("Cache-Control", "no-store")
-	if response.StatusCode >= 400 {
-		data, _ := io.ReadAll(io.LimitReader(response.Body, MaxBody))
-		parsed, _ := decodeObject(data)
-		message := text(obj(parsed["error"])["message"])
-		if message == "" {
-			message = fmt.Sprintf("Upstream Chat Completions request failed (%d)", response.StatusCode)
-		}
-		writeResponsesError(w, response.StatusCode, message)
-		return
-	}
-	if strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream") {
-		if stream {
-			s := newChatResponsesStream(w, model, upstreamModel, bridge)
-			done, err := readChatEvents(response.Body, s.chunk)
-			if err != nil {
-				s.fail(err)
-				return
-			}
-			if !s.seenChunk || (!done && s.finishReason == "") {
-				s.fail(errors.New("Chat Completions stream ended unexpectedly"))
-				return
-			}
-			if err := s.finish(); err != nil {
-				s.fail(err)
-			}
-			return
-		}
-		acc := newChatAccumulator()
-		done, err := readChatEvents(response.Body, acc.chunk)
-		if err != nil {
-			writeResponsesError(w, 502, err.Error())
-			return
-		}
-		if !acc.seenChunk || (!done && acc.finishReason == "") {
-			writeResponsesError(w, 502, "Chat Completions stream ended unexpectedly")
-			return
-		}
-		writeChatResponseJSON(w, acc.completion(), model, upstreamModel, false, bridge)
-		return
-	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, MaxBody+1))
-	if err != nil || len(data) > MaxBody {
-		writeResponsesError(w, 502, "Could not read Chat Completions reply")
-		return
-	}
-	parsed, err := decodeObject(data)
-	if err != nil {
-		writeResponsesError(w, 502, "Provider returned invalid Chat Completions JSON")
-		return
-	}
-	writeChatResponseJSON(w, parsed, model, upstreamModel, stream, bridge)
+	writeChatBridgeResponse(w, response, stream, writeResponsesError,
+		func() chatBridgeStream { return newChatResponsesStream(w, model, upstreamModel, bridge) },
+		func(completion object, s bool) { writeChatResponseJSON(w, completion, model, upstreamModel, s, bridge) },
+	)
 }
 
 func writeChatResponseJSON(w http.ResponseWriter, completion object, model, upstreamModel string, stream bool, bridge *responsesBridge) {
@@ -624,8 +551,7 @@ func writeChatResponseJSON(w http.ResponseWriter, completion object, model, upst
 		return
 	}
 	if !stream {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(converted)
+		writeJSON(w, converted)
 		return
 	}
 	s := newChatResponsesStream(w, model, upstreamModel, bridge)
@@ -677,24 +603,17 @@ func newChatResponsesStream(w http.ResponseWriter, model, upstreamModel string, 
 }
 
 func (s *chatResponsesStream) send(kind string, value object) error {
-	s.w.Header().Set("Content-Type", "text/event-stream")
-	value["type"], value["sequence_number"] = kind, s.sequence
+	value["sequence_number"] = s.sequence
 	s.sequence++
-	data, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	if _, err = fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", kind, data); err != nil {
-		return err
-	}
-	return http.NewResponseController(s.w).Flush()
+	return writeSSEEvent(s.w, kind, value)
+}
+
+func (s *chatResponsesStream) endedUnexpectedly(done bool) bool {
+	return !s.seenChunk || (!done && s.finishReason == "")
 }
 
 func (s *chatResponsesStream) snapshot(status string) object {
-	return object{
-		"id": s.id, "object": "response", "created_at": 0, "model": s.model,
-		"status": status, "output": []any{}, "error": nil, "incomplete_details": nil, "usage": nil,
-	}
+	return responseSnapshot(s.id, s.model, status)
 }
 
 func (s *chatResponsesStream) ensureStarted() error {
@@ -827,26 +746,39 @@ func (s *chatResponsesStream) closeMessage(status string) error {
 	return s.send("response.output_item.done", object{"output_index": s.msgOutputIndex, "item": item})
 }
 
+func (s *chatResponsesStream) appendMessage(refusal bool, delta string) error {
+	if err := s.openMessage(refusal); err != nil {
+		return err
+	}
+	s.msgText.WriteString(delta)
+	event := "response.output_text.delta"
+	if refusal {
+		event = "response.refusal.delta"
+	}
+	return s.send(event, object{
+		"item_id":       s.msgItemID,
+		"output_index":  s.msgOutputIndex,
+		"content_index": 0,
+		"delta":         delta,
+	})
+}
+
 func (s *chatResponsesStream) chunk(c object) error {
-	if err := chatStreamError(c); err != nil {
+	ch, err := parseChatChunk(c)
+	if err != nil {
 		return err
 	}
 	s.seenChunk = true
-	if id := text(c["id"]); id != "" && s.id == "" {
-		s.id = id
+	if ch.id != "" && s.id == "" {
+		s.id = ch.id
 	}
-	if u := obj(c["usage"]); len(u) > 0 {
-		s.usage = u
+	if ch.usage != nil {
+		s.usage = ch.usage
 	}
-	choices := array(c["choices"])
-	if len(choices) == 0 {
-		return nil
+	if ch.finishReason != "" {
+		s.finishReason = ch.finishReason
 	}
-	choice := obj(choices[0])
-	if fr := text(choice["finish_reason"]); fr != "" {
-		s.finishReason = fr
-	}
-	delta := obj(choice["delta"])
+	delta := ch.delta
 	if delta == nil {
 		return nil
 	}
@@ -857,30 +789,12 @@ func (s *chatResponsesStream) chunk(c object) error {
 		s.reasoningText.WriteString(rtext)
 	}
 	if content := text(delta["content"]); content != "" {
-		if err := s.openMessage(false); err != nil {
-			return err
-		}
-		s.msgText.WriteString(content)
-		if err := s.send("response.output_text.delta", object{
-			"item_id":       s.msgItemID,
-			"output_index":  s.msgOutputIndex,
-			"content_index": 0,
-			"delta":         content,
-		}); err != nil {
+		if err := s.appendMessage(false, content); err != nil {
 			return err
 		}
 	}
 	if refusal := text(delta["refusal"]); refusal != "" {
-		if err := s.openMessage(true); err != nil {
-			return err
-		}
-		s.msgText.WriteString(refusal)
-		if err := s.send("response.refusal.delta", object{
-			"item_id":       s.msgItemID,
-			"output_index":  s.msgOutputIndex,
-			"content_index": 0,
-			"delta":         refusal,
-		}); err != nil {
+		if err := s.appendMessage(true, refusal); err != nil {
 			return err
 		}
 	}
@@ -966,29 +880,85 @@ func (s *chatResponsesStream) chunk(c object) error {
 	return nil
 }
 
+func (s *chatResponsesStream) emitToolItem(outIdx int, item object, field, eventPrefix string) error {
+	initial := cloneToolObject(item)
+	initial[field], initial["status"] = "", "in_progress"
+	if err := s.send("response.output_item.added", object{"output_index": outIdx, "item": initial}); err != nil {
+		return err
+	}
+	if val := text(item[field]); val != "" {
+		if err := s.send(eventPrefix+".delta", object{"item_id": item["id"], "output_index": outIdx, "delta": val}); err != nil {
+			return err
+		}
+	}
+	if err := s.send(eventPrefix+".done", object{"item_id": item["id"], "output_index": outIdx, field: text(item[field])}); err != nil {
+		return err
+	}
+	return s.send("response.output_item.done", object{"output_index": outIdx, "item": item})
+}
+
+func (s *chatResponsesStream) emitOutputItem(outIdx int, item object) error {
+	switch text(item["type"]) {
+	case "message":
+		part := obj(array(item["content"])[0])
+		isRefusal := text(part["type"]) == "refusal"
+		empty := object{"type": "output_text", "text": "", "annotations": []any{}}
+		if isRefusal {
+			empty = object{"type": "refusal", "refusal": ""}
+		}
+		initial := object{"type": "message", "id": item["id"], "role": "assistant", "status": "in_progress", "content": []any{empty}}
+		if err := s.send("response.output_item.added", object{"output_index": outIdx, "item": initial}); err != nil {
+			return err
+		}
+		if err := s.send("response.content_part.added", object{"item_id": item["id"], "output_index": outIdx, "content_index": 0, "part": empty}); err != nil {
+			return err
+		}
+		if isRefusal {
+			val := text(part["refusal"])
+			if val != "" {
+				if err := s.send("response.refusal.delta", object{"item_id": item["id"], "output_index": outIdx, "content_index": 0, "delta": val}); err != nil {
+					return err
+				}
+			}
+			if err := s.send("response.refusal.done", object{"item_id": item["id"], "output_index": outIdx, "content_index": 0, "refusal": val}); err != nil {
+				return err
+			}
+		} else {
+			val := text(part["text"])
+			if val != "" {
+				if err := s.send("response.output_text.delta", object{"item_id": item["id"], "output_index": outIdx, "content_index": 0, "delta": val}); err != nil {
+					return err
+				}
+			}
+			if err := s.send("response.output_text.done", object{"item_id": item["id"], "output_index": outIdx, "content_index": 0, "text": val, "annotations": []any{}}); err != nil {
+				return err
+			}
+		}
+		if err := s.send("response.content_part.done", object{"item_id": item["id"], "output_index": outIdx, "content_index": 0, "part": part}); err != nil {
+			return err
+		}
+		return s.send("response.output_item.done", object{"output_index": outIdx, "item": item})
+	case "function_call":
+		return s.emitToolItem(outIdx, item, "arguments", "response.function_call_arguments")
+	case "custom_tool_call":
+		return s.emitToolItem(outIdx, item, "input", "response.custom_tool_call_input")
+	default:
+		if err := s.send("response.output_item.added", object{"output_index": outIdx, "item": item}); err != nil {
+			return err
+		}
+		return s.send("response.output_item.done", object{"output_index": outIdx, "item": item})
+	}
+}
+
 func (s *chatResponsesStream) finish() error {
 	if err := s.ensureStarted(); err != nil {
 		return err
 	}
-	status := "completed"
-	var incomplete any
-	switch s.finishReason {
-	case "length":
-		status = "incomplete"
-		incomplete = object{"reason": "max_output_tokens"}
-	case "content_filter":
-		status = "incomplete"
-		incomplete = object{"reason": "content_filter"}
-	}
+	status, incomplete := chatResponsesStatus(s.finishReason)
 	if err := s.closeMessage(status); err != nil {
 		return err
 	}
-	keys := make([]int, 0, len(s.tools))
-	for k := range s.tools {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
+	for _, k := range orderedInts(s.tools) {
 		st := s.tools[k]
 		if st.name == "" {
 			continue
@@ -1020,11 +990,10 @@ func (s *chatResponsesStream) finish() error {
 			return err
 		}
 		if st.streamed {
-			args := text(item["arguments"])
 			if err := s.send("response.function_call_arguments.done", object{
 				"item_id":      st.itemID,
 				"output_index": st.outputIndex,
-				"arguments":    args,
+				"arguments":    text(item["arguments"]),
 			}); err != nil {
 				return err
 			}
@@ -1034,90 +1003,9 @@ func (s *chatResponsesStream) finish() error {
 			}
 		} else {
 			outIdx := len(s.output)
-			switch text(item["type"]) {
-			case "custom_tool_call":
-				initial := object{
-					"type":    "custom_tool_call",
-					"id":      item["id"],
-					"call_id": item["call_id"],
-					"name":    item["name"],
-					"input":   "",
-					"status":  "in_progress",
-				}
-				if item["namespace"] != nil {
-					initial["namespace"] = item["namespace"]
-				}
-				s.output = append(s.output, initial)
-				if err := s.send("response.output_item.added", object{"output_index": outIdx, "item": initial}); err != nil {
-					return err
-				}
-				input := text(item["input"])
-				if input != "" {
-					if err := s.send("response.custom_tool_call_input.delta", object{
-						"item_id":      item["id"],
-						"output_index": outIdx,
-						"delta":        input,
-					}); err != nil {
-						return err
-					}
-				}
-				if err := s.send("response.custom_tool_call_input.done", object{
-					"item_id":      item["id"],
-					"output_index": outIdx,
-					"input":        input,
-				}); err != nil {
-					return err
-				}
-				s.output[outIdx] = item
-				if err := s.send("response.output_item.done", object{"output_index": outIdx, "item": item}); err != nil {
-					return err
-				}
-			case "function_call":
-				initial := object{
-					"type":      "function_call",
-					"id":        item["id"],
-					"call_id":   item["call_id"],
-					"name":      item["name"],
-					"arguments": "",
-					"status":    "in_progress",
-				}
-				if item["namespace"] != nil {
-					initial["namespace"] = item["namespace"]
-				}
-				s.output = append(s.output, initial)
-				if err := s.send("response.output_item.added", object{"output_index": outIdx, "item": initial}); err != nil {
-					return err
-				}
-				args := text(item["arguments"])
-				if args != "" {
-					if err := s.send("response.function_call_arguments.delta", object{
-						"item_id":      item["id"],
-						"output_index": outIdx,
-						"delta":        args,
-					}); err != nil {
-						return err
-					}
-				}
-				if err := s.send("response.function_call_arguments.done", object{
-					"item_id":      item["id"],
-					"output_index": outIdx,
-					"arguments":    args,
-				}); err != nil {
-					return err
-				}
-				s.output[outIdx] = item
-				if err := s.send("response.output_item.done", object{"output_index": outIdx, "item": item}); err != nil {
-					return err
-				}
-			default:
-				// tool_search_call
-				s.output = append(s.output, item)
-				if err := s.send("response.output_item.added", object{"output_index": outIdx, "item": item}); err != nil {
-					return err
-				}
-				if err := s.send("response.output_item.done", object{"output_index": outIdx, "item": item}); err != nil {
-					return err
-				}
+			s.output = append(s.output, item)
+			if err := s.emitOutputItem(outIdx, item); err != nil {
+				return err
 			}
 		}
 	}
@@ -1125,10 +1013,7 @@ func (s *chatResponsesStream) finish() error {
 		item := chatReasoningResponseItem(s.id, s.upstreamModel, s.reasoningOpaque, s.reasoningText.String())
 		outIdx := len(s.output)
 		s.output = append(s.output, item)
-		if err := s.send("response.output_item.added", object{"output_index": outIdx, "item": item}); err != nil {
-			return err
-		}
-		if err := s.send("response.output_item.done", object{"output_index": outIdx, "item": item}); err != nil {
+		if err := s.emitOutputItem(outIdx, item); err != nil {
 			return err
 		}
 	}
@@ -1152,91 +1037,8 @@ func (s *chatResponsesStream) emitCompleteResponse(response object) error {
 		return err
 	}
 	for i, v := range array(response["output"]) {
-		item := obj(v)
-		switch text(item["type"]) {
-		case "message":
-			part := obj(array(item["content"])[0])
-			empty := object{"type": "output_text", "text": "", "annotations": []any{}}
-			if text(part["type"]) == "refusal" {
-				empty = object{"type": "refusal", "refusal": ""}
-			}
-			initial := object{"type": "message", "id": item["id"], "role": "assistant", "status": "in_progress", "content": []any{empty}}
-			if err := s.send("response.output_item.added", object{"output_index": i, "item": initial}); err != nil {
-				return err
-			}
-			if err := s.send("response.content_part.added", object{"item_id": item["id"], "output_index": i, "content_index": 0, "part": empty}); err != nil {
-				return err
-			}
-			if text(part["type"]) == "refusal" {
-				val := text(part["refusal"])
-				if val != "" {
-					if err := s.send("response.refusal.delta", object{"item_id": item["id"], "output_index": i, "content_index": 0, "delta": val}); err != nil {
-						return err
-					}
-				}
-				if err := s.send("response.refusal.done", object{"item_id": item["id"], "output_index": i, "content_index": 0, "refusal": val}); err != nil {
-					return err
-				}
-			} else {
-				val := text(part["text"])
-				if val != "" {
-					if err := s.send("response.output_text.delta", object{"item_id": item["id"], "output_index": i, "content_index": 0, "delta": val}); err != nil {
-						return err
-					}
-				}
-				if err := s.send("response.output_text.done", object{"item_id": item["id"], "output_index": i, "content_index": 0, "text": val, "annotations": []any{}}); err != nil {
-					return err
-				}
-			}
-			if err := s.send("response.content_part.done", object{"item_id": item["id"], "output_index": i, "content_index": 0, "part": part}); err != nil {
-				return err
-			}
-			if err := s.send("response.output_item.done", object{"output_index": i, "item": item}); err != nil {
-				return err
-			}
-		case "function_call":
-			initial := cloneToolObject(item)
-			initial["arguments"], initial["status"] = "", "in_progress"
-			if err := s.send("response.output_item.added", object{"output_index": i, "item": initial}); err != nil {
-				return err
-			}
-			args := text(item["arguments"])
-			if args != "" {
-				if err := s.send("response.function_call_arguments.delta", object{"item_id": item["id"], "output_index": i, "delta": args}); err != nil {
-					return err
-				}
-			}
-			if err := s.send("response.function_call_arguments.done", object{"item_id": item["id"], "output_index": i, "arguments": args}); err != nil {
-				return err
-			}
-			if err := s.send("response.output_item.done", object{"output_index": i, "item": item}); err != nil {
-				return err
-			}
-		case "custom_tool_call":
-			initial := cloneToolObject(item)
-			initial["input"], initial["status"] = "", "in_progress"
-			if err := s.send("response.output_item.added", object{"output_index": i, "item": initial}); err != nil {
-				return err
-			}
-			val := text(item["input"])
-			if val != "" {
-				if err := s.send("response.custom_tool_call_input.delta", object{"item_id": item["id"], "output_index": i, "delta": val}); err != nil {
-					return err
-				}
-			}
-			if err := s.send("response.custom_tool_call_input.done", object{"item_id": item["id"], "output_index": i, "input": val}); err != nil {
-				return err
-			}
-			if err := s.send("response.output_item.done", object{"output_index": i, "item": item}); err != nil {
-				return err
-			}
-		default:
-			if err := s.send("response.output_item.added", object{"output_index": i, "item": item}); err != nil {
-				return err
-			}
-			if err := s.send("response.output_item.done", object{"output_index": i, "item": item}); err != nil {
-				return err
-			}
+		if err := s.emitOutputItem(i, obj(v)); err != nil {
+			return err
 		}
 	}
 	return s.send("response."+text(response["status"]), object{"response": response})

@@ -490,18 +490,14 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	query := url.Values{}
 	header := r.Header
-	if converted {
+	if converted || reverse {
 		header = r.Header.Clone()
 		header.Del("Anthropic-Version")
 		header.Del("Anthropic-Beta")
-	}
-	if reverse {
-		header = r.Header.Clone()
-		header.Del("OpenAI-Beta")
-		header.Del("Anthropic-Version")
-		header.Del("Anthropic-Beta")
-	}
-	if beta := r.URL.Query().Get("beta"); beta == "true" && !converted && !reverse {
+		if reverse {
+			header.Del("OpenAI-Beta")
+		}
+	} else if beta := r.URL.Query().Get("beta"); beta == "true" {
 		query.Set("beta", beta)
 	}
 	response, err := target.Client.Forward(ctx, provider.RawRequest{Endpoint: endpoint, RawQuery: query.Encode(), Body: body, Header: header, ConversationID: conversationID(profileID+":"+model.ProviderID, r.Header), AgentInitiated: agent, Vision: vision})

@@ -148,13 +148,8 @@ func responsesToMessages(body []byte, model provider.Model) ([]byte, bool, *resp
 	bridge := &responsesBridge{custom: map[string]bool{}}
 	fail := func(err error) ([]byte, bool, *responsesBridge, error) { return nil, false, nil, err }
 	// Client-only hints (store/include/cache keys/metadata) need no upstream state.
-	for _, key := range []string{"previous_response_id", "conversation", "context_management", "max_tool_calls"} {
-		if src[key] != nil {
-			return fail(fmt.Errorf("Responses %s is not supported by the Messages bridge", key))
-		}
-	}
-	if src["background"] == true || text(src["truncation"]) == "auto" {
-		return fail(errors.New("background execution and automatic truncation are not supported by the Messages bridge"))
+	if err := validateResponsesUnsupported(src, "Messages bridge"); err != nil {
+		return fail(err)
 	}
 	cache, err := newBridgeCache(src, false)
 	if err != nil {
@@ -284,13 +279,11 @@ func responsesToMessages(body []byte, model provider.Model) ([]byte, bool, *resp
 				}
 			} else {
 				bridge.custom[name] = true
-				converted["input_schema"] = object{"type": "object", "properties": object{"input": object{"type": "string"}}, "required": []string{"input"}, "additionalProperties": false}
-				if format := obj(tool["format"]); format != nil && text(format["type"]) != "text" {
-					if text(format["type"]) != "grammar" || !slices.Contains([]string{"lark", "regex"}, text(format["syntax"])) {
-						return fail(errors.New("unsupported custom tool format"))
-					}
-					converted["description"] = text(tool["description"]) + "\nReturn the raw tool input in the input string. Input format (" + text(format["syntax"]) + "):\n" + text(format["definition"])
+				schema, desc, err := customToolSchemaAndDescription(tool)
+				if err != nil {
+					return fail(err)
 				}
+				converted["input_schema"], converted["description"] = schema, desc
 			}
 			tools = append(tools, converted)
 		default:

@@ -212,32 +212,23 @@ func modelEnabled(p *store.Provider, id string) bool {
 }
 
 func (a *app) setModelEnabled(providerID, modelID string, enabled bool) {
-	p, r := a.provider(providerID), a.providers[providerID]
-	if p == nil || r == nil || !slices.ContainsFunc(r.models, func(model provider.Model) bool { return model.ID == modelID }) {
-		return
-	}
-	changed := false
-	if enabled {
-		if slices.Contains(p.DisabledModels, modelID) {
-			p.DisabledModels = slices.DeleteFunc(p.DisabledModels, func(id string) bool { return id == modelID })
-			changed = true
-		}
-	} else if !slices.Contains(p.DisabledModels, modelID) {
-		p.DisabledModels = append(p.DisabledModels, modelID)
-		changed = true
-	}
-	if changed {
-		a.saveSettings()
-	}
+	a.applyModelVisibility(providerID, modelID, enabled)
 }
 
 func (a *app) setAllModelsEnabled(providerID string, enabled bool) {
+	a.applyModelVisibility(providerID, "", enabled)
+}
+
+func (a *app) applyModelVisibility(providerID, modelID string, enabled bool) {
 	p, r := a.provider(providerID), a.providers[providerID]
-	if p == nil || r == nil || len(r.models) == 0 {
+	if p == nil || r == nil {
 		return
 	}
 	changed := false
 	for _, model := range r.models {
+		if modelID != "" && model.ID != modelID {
+			continue
+		}
 		if enabled {
 			if slices.Contains(p.DisabledModels, model.ID) {
 				p.DisabledModels = slices.DeleteFunc(p.DisabledModels, func(id string) bool { return id == model.ID })

@@ -4,9 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"slices"
 	"strings"
 
 	"github.com/fondoger/copilotchat/internal/provider"
@@ -188,24 +186,7 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, err
 			if len(texts) == 0 && len(toolCalls) == 0 && reasoningOpaque == "" && reasoningText == "" {
 				continue
 			}
-			asst := object{"role": "assistant"}
-			if len(texts) > 0 {
-				asst["content"] = strings.Join(texts, "\n\n")
-			} else if len(toolCalls) > 0 {
-				asst["content"] = nil
-			} else {
-				asst["content"] = ""
-			}
-			if len(toolCalls) > 0 {
-				asst["tool_calls"] = toolCalls
-			}
-			if reasoningOpaque != "" {
-				asst["reasoning_opaque"] = reasoningOpaque
-			}
-			if reasoningText != "" {
-				asst["reasoning_text"] = reasoningText
-			}
-			messages = append(messages, asst)
+			messages = append(messages, buildChatAssistantMessage(texts, toolCalls, reasoningOpaque, reasoningText))
 		}
 	}
 	if len(messages) == 0 {
@@ -289,16 +270,12 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, err
 		}
 	}
 
-	format := obj(obj(src["output_config"])["format"])
-	if format == nil {
-		format = obj(src["output_format"])
-	}
-	if text(format["type"]) == "json_schema" {
+	if schema, ok := messagesJSONSchema(src); ok {
 		dst["response_format"] = object{
 			"type": "json_schema",
 			"json_schema": object{
 				"name":   "response",
-				"schema": format["schema"],
+				"schema": schema,
 				"strict": true,
 			},
 		}
@@ -309,38 +286,17 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, err
 }
 
 func convertChatToolAddition(block object, model provider.Model) (object, error) {
-	wrapper := obj(block["tool"])
-	definition := obj(wrapper["definition"])
-	if wrapper["type"] != "tool_definition" || definition == nil {
-		return nil, errors.New("tool_addition requires a tool_definition")
-	}
-	if v, exists := definition["defer_loading"]; exists && v != false {
-		return nil, errors.New("tool_addition requires an immediately available tool")
-	}
-	if definition["allowed_callers"] != nil {
-		return nil, errors.New("tool allowed_callers is not supported by the Chat Completions bridge")
+	definition, err := extractToolAddition(block, "Chat Completions bridge")
+	if err != nil {
+		return nil, err
 	}
 	return chatFunctionTool(definition, model)
 }
 
 func chatFunctionTool(tool object, model provider.Model) (object, error) {
-	if kind := text(tool["type"]); kind != "" && kind != "custom" {
-		return nil, fmt.Errorf("server tool %q is not supported by the Chat Completions bridge; use client-side tools", kind)
-	}
-	name := text(tool["name"])
-	if name == "" {
-		return nil, errors.New("tool name is required")
-	}
-	strict := false
-	if value, exists := tool["strict"]; exists {
-		var ok bool
-		strict, ok = value.(bool)
-		if !ok {
-			return nil, errors.New("tool strict must be a boolean")
-		}
-	}
-	if strict && !model.StructuredOutputs {
-		return nil, errors.New("model does not advertise strict tool schemas")
+	name, strict, err := validateMessagesFunctionTool(tool, model, "Chat Completions bridge")
+	if err != nil {
+		return nil, err
 	}
 	fn := object{
 		"name":       name,
@@ -360,13 +316,9 @@ func chatContentPart(b object) (object, error) {
 	case "text":
 		return object{"type": "text", "text": text(b["text"])}, nil
 	case "image":
-		source := obj(b["source"])
-		u := text(source["url"])
-		if text(source["type"]) == "base64" {
-			u = "data:" + text(source["media_type"]) + ";base64," + text(source["data"])
-		}
-		if u == "" {
-			return nil, errors.New("image needs a URL or base64 source")
+		u, err := imageSourceURL(b)
+		if err != nil {
+			return nil, err
 		}
 		return object{"type": "image_url", "image_url": object{"url": u}}, nil
 	case "document":
@@ -502,59 +454,10 @@ func chatCompletionToMessage(completion object, model, upstreamModel string) (ob
 }
 
 func writeChatMessagesResponse(w http.ResponseWriter, response *http.Response, model, upstreamModel string, stream bool) {
-	w.Header().Set("Cache-Control", "no-store")
-	if response.StatusCode >= 400 {
-		data, _ := io.ReadAll(io.LimitReader(response.Body, MaxBody))
-		parsed, _ := decodeObject(data)
-		message := text(obj(parsed["error"])["message"])
-		if message == "" {
-			message = fmt.Sprintf("Upstream Chat Completions request failed (%d)", response.StatusCode)
-		}
-		apiError(w, response.StatusCode, message)
-		return
-	}
-	if strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream") {
-		if stream {
-			s := newChatMessagesStream(w, model, upstreamModel)
-			done, err := readChatEvents(response.Body, s.chunk)
-			if err != nil {
-				s.fail(err)
-				return
-			}
-			if !s.seenChunk || (!done && s.finishReason == "") {
-				s.fail(errors.New("Chat Completions stream ended unexpectedly"))
-				return
-			}
-			if err := s.finish(); err != nil {
-				s.fail(err)
-			}
-			return
-		}
-		// Upstream streamed even though client requested JSON: assemble complete reply.
-		acc := newChatAccumulator()
-		done, err := readChatEvents(response.Body, acc.chunk)
-		if err != nil {
-			apiError(w, 502, err.Error())
-			return
-		}
-		if !acc.seenChunk || (!done && acc.finishReason == "") {
-			apiError(w, 502, "Chat Completions stream ended unexpectedly")
-			return
-		}
-		writeChatMessageJSON(w, acc.completion(), model, upstreamModel, false)
-		return
-	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, MaxBody+1))
-	if err != nil || len(data) > MaxBody {
-		apiError(w, 502, "Could not read Chat Completions reply")
-		return
-	}
-	parsed, err := decodeObject(data)
-	if err != nil {
-		apiError(w, 502, "Provider returned invalid Chat Completions JSON")
-		return
-	}
-	writeChatMessageJSON(w, parsed, model, upstreamModel, stream)
+	writeChatBridgeResponse(w, response, stream, apiError,
+		func() chatBridgeStream { return newChatMessagesStream(w, model, upstreamModel) },
+		func(completion object, s bool) { writeChatMessageJSON(w, completion, model, upstreamModel, s) },
+	)
 }
 
 func writeChatMessageJSON(w http.ResponseWriter, completion object, model, upstreamModel string, stream bool) {
@@ -564,8 +467,7 @@ func writeChatMessageJSON(w http.ResponseWriter, completion object, model, upstr
 		return
 	}
 	if !stream {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(message)
+		writeJSON(w, message)
 		return
 	}
 	s := newChatMessagesStream(w, model, upstreamModel)
@@ -600,41 +502,36 @@ func newChatAccumulator() *chatAccumulator {
 }
 
 func (a *chatAccumulator) chunk(c object) error {
-	if err := chatStreamError(c); err != nil {
+	ch, err := parseChatChunk(c)
+	if err != nil {
 		return err
 	}
 	a.seenChunk = true
-	if id := text(c["id"]); id != "" && a.id == "" {
-		a.id = id
+	if ch.id != "" && a.id == "" {
+		a.id = ch.id
 	}
-	if u := obj(c["usage"]); len(u) > 0 {
-		a.usage = u
+	if ch.usage != nil {
+		a.usage = ch.usage
 	}
-	choices := array(c["choices"])
-	if len(choices) == 0 {
+	if ch.finishReason != "" {
+		a.finishReason = ch.finishReason
+	}
+	if ch.delta == nil {
 		return nil
 	}
-	choice := obj(choices[0])
-	if fr := text(choice["finish_reason"]); fr != "" {
-		a.finishReason = fr
-	}
-	delta := obj(choice["delta"])
-	if delta == nil {
-		return nil
-	}
-	if s := text(delta["content"]); s != "" {
+	if s := text(ch.delta["content"]); s != "" {
 		a.content.WriteString(s)
 	}
-	if s := text(delta["refusal"]); s != "" {
+	if s := text(ch.delta["refusal"]); s != "" {
 		a.refusal.WriteString(s)
 	}
-	if s := text(delta["reasoning_text"]); s != "" {
+	if s := text(ch.delta["reasoning_text"]); s != "" {
 		a.reasoningText.WriteString(s)
 	}
-	if s := text(delta["reasoning_opaque"]); s != "" {
+	if s := text(ch.delta["reasoning_opaque"]); s != "" {
 		a.reasoningOpaque = s
 	}
-	for _, v := range array(delta["tool_calls"]) {
+	for _, v := range array(ch.delta["tool_calls"]) {
 		tc := obj(v)
 		idx := number(tc["index"])
 		acc := a.toolCalls[idx]
@@ -657,19 +554,6 @@ func (a *chatAccumulator) chunk(c object) error {
 	return nil
 }
 
-func (a *chatAccumulator) orderedTools() []*chatToolAccum {
-	keys := make([]int, 0, len(a.toolCalls))
-	for k := range a.toolCalls {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	out := make([]*chatToolAccum, 0, len(keys))
-	for _, k := range keys {
-		out = append(out, a.toolCalls[k])
-	}
-	return out
-}
-
 func (a *chatAccumulator) completion() object {
 	msg := object{"role": "assistant"}
 	if a.content.Len() > 0 {
@@ -686,10 +570,10 @@ func (a *chatAccumulator) completion() object {
 	if a.reasoningOpaque != "" {
 		msg["reasoning_opaque"] = a.reasoningOpaque
 	}
-	ordered := a.orderedTools()
-	if len(ordered) > 0 {
-		list := make([]any, 0, len(ordered))
-		for _, tc := range ordered {
+	if keys := orderedInts(a.toolCalls); len(keys) > 0 {
+		list := make([]any, 0, len(keys))
+		for _, k := range keys {
+			tc := a.toolCalls[k]
 			list = append(list, object{
 				"id":   tc.id,
 				"type": "function",
@@ -739,13 +623,11 @@ func newChatMessagesStream(w http.ResponseWriter, model, upstreamModel string) *
 }
 
 func (s *chatMessagesStream) send(kind string, value object) error {
-	s.w.Header().Set("Content-Type", "text/event-stream")
-	value["type"] = kind
-	data, _ := json.Marshal(value)
-	if _, err := fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", kind, data); err != nil {
-		return err
-	}
-	return http.NewResponseController(s.w).Flush()
+	return writeSSEEvent(s.w, kind, value)
+}
+
+func (s *chatMessagesStream) endedUnexpectedly(done bool) bool {
+	return !s.seenChunk || (!done && s.finishReason == "")
 }
 
 func (s *chatMessagesStream) ensureStarted() error {
@@ -813,13 +695,7 @@ func (s *chatMessagesStream) delta(b *messageBlock, value string) error {
 		return nil
 	}
 	b.value.WriteString(value)
-	field, kind := "text", "text_delta"
-	if b.kind == "thinking" {
-		field, kind = "thinking", "thinking_delta"
-	} else if b.kind == "tool_use" {
-		field, kind = "partial_json", "input_json_delta"
-	}
-	return s.send("content_block_delta", object{"index": b.index, "delta": object{"type": kind, field: value}})
+	return s.send("content_block_delta", object{"index": b.index, "delta": anthropicBlockDelta(b.kind, value)})
 }
 
 func (s *chatMessagesStream) openToolBlock(initial object) (*messageBlock, error) {
@@ -849,26 +725,33 @@ func (s *chatMessagesStream) closeBlock(b *messageBlock) error {
 	return s.send("content_block_stop", object{"index": b.index})
 }
 
+func (s *chatMessagesStream) appendText(value string) error {
+	if s.textBlock == nil || s.textBlock.stopped {
+		b, err := s.openBlock("text", object{"type": "text", "text": ""})
+		if err != nil {
+			return err
+		}
+		s.textBlock = b
+	}
+	return s.delta(s.textBlock, value)
+}
+
 func (s *chatMessagesStream) chunk(c object) error {
-	if err := chatStreamError(c); err != nil {
+	ch, err := parseChatChunk(c)
+	if err != nil {
 		return err
 	}
 	s.seenChunk = true
-	if id := text(c["id"]); id != "" && s.id == "" {
-		s.id = id
+	if ch.id != "" && s.id == "" {
+		s.id = ch.id
 	}
-	if u := obj(c["usage"]); len(u) > 0 {
-		s.usage = u
+	if ch.usage != nil {
+		s.usage = ch.usage
 	}
-	choices := array(c["choices"])
-	if len(choices) == 0 {
-		return nil
+	if ch.finishReason != "" {
+		s.finishReason = ch.finishReason
 	}
-	choice := obj(choices[0])
-	if fr := text(choice["finish_reason"]); fr != "" {
-		s.finishReason = fr
-	}
-	delta := obj(choice["delta"])
+	delta := ch.delta
 	if delta == nil {
 		return nil
 	}
@@ -889,27 +772,13 @@ func (s *chatMessagesStream) chunk(c object) error {
 		}
 	}
 	if content := text(delta["content"]); content != "" {
-		if s.textBlock == nil || s.textBlock.stopped {
-			b, err := s.openBlock("text", object{"type": "text", "text": ""})
-			if err != nil {
-				return err
-			}
-			s.textBlock = b
-		}
-		if err := s.delta(s.textBlock, content); err != nil {
+		if err := s.appendText(content); err != nil {
 			return err
 		}
 	}
 	if refusal := text(delta["refusal"]); refusal != "" {
 		s.hasRefusal = true
-		if s.textBlock == nil || s.textBlock.stopped {
-			b, err := s.openBlock("text", object{"type": "text", "text": ""})
-			if err != nil {
-				return err
-			}
-			s.textBlock = b
-		}
-		if err := s.delta(s.textBlock, refusal); err != nil {
+		if err := s.appendText(refusal); err != nil {
 			return err
 		}
 	}
@@ -972,13 +841,8 @@ func (s *chatMessagesStream) finish() error {
 		return err
 	}
 	// Emit any buffered tool calls and close open tool blocks in index order.
-	keys := make([]int, 0, len(s.tools))
-	for k := range s.tools {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
 	hasTools := false
-	for _, k := range keys {
+	for _, k := range orderedInts(s.tools) {
 		acc := s.tools[k]
 		if acc.name == "" {
 			continue
