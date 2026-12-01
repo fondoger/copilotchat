@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"unicode/utf16"
@@ -191,16 +190,10 @@ func writeResponsesError(w http.ResponseWriter, status int, message string) {
 func writeResponsesResponse(w http.ResponseWriter, response *http.Response, model string, stream bool, bridge *responsesBridge) {
 	w.Header().Set("Cache-Control", "no-store")
 	if response.StatusCode >= 400 {
-		data, _ := io.ReadAll(io.LimitReader(response.Body, MaxBody))
-		body, _ := decodeObject(data)
-		message := text(obj(body["error"])["message"])
-		if message == "" {
-			message = fmt.Sprintf("Upstream Anthropic request failed (%d)", response.StatusCode)
-		}
-		writeResponsesError(w, response.StatusCode, message)
+		writeResponsesError(w, response.StatusCode, readUpstreamError(response, "Anthropic"))
 		return
 	}
-	if strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream") {
+	if isEventStream(response) {
 		s := newResponsesStream(w, model, bridge, stream)
 		err := readResponseEvents(response.Body, s.event)
 		if err != nil && !errors.Is(err, errResponseFinished) {
@@ -212,14 +205,9 @@ func writeResponsesResponse(w http.ResponseWriter, response *http.Response, mode
 		}
 		return
 	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, MaxBody+1))
-	if err != nil || len(data) > MaxBody {
-		writeResponsesError(w, 502, "Could not read Anthropic reply")
-		return
-	}
-	message, err := decodeObject(data)
-	if err != nil {
-		writeResponsesError(w, 502, "Provider returned invalid Anthropic JSON")
+	message, errMsg := readUpstreamJSON(response, "Anthropic")
+	if errMsg != "" {
+		writeResponsesError(w, 502, errMsg)
 		return
 	}
 	converted, err := messagesToResponse(message, model, bridge)
@@ -228,8 +216,7 @@ func writeResponsesResponse(w http.ResponseWriter, response *http.Response, mode
 		return
 	}
 	if !stream {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(converted)
+		writeJSON(w, converted)
 		return
 	}
 	s := newResponsesStream(w, model, bridge, true)
@@ -273,22 +260,13 @@ func (s *responsesStream) send(kind string, value object) error {
 	if !s.streaming {
 		return nil
 	}
-	s.w.Header().Set("Content-Type", "text/event-stream")
-	value["type"], value["sequence_number"] = kind, s.sequence
+	value["sequence_number"] = s.sequence
 	s.sequence++
-	data, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	if _, err = fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", kind, data); err != nil {
-		return err
-	}
-	return http.NewResponseController(s.w).Flush()
+	return writeSSEEvent(s.w, kind, value)
 }
 
 func (s *responsesStream) snapshot(status string) object {
-	return object{"id": s.id, "object": "response", "created_at": 0, "model": s.model, "status": status,
-		"output": []any{}, "error": nil, "incomplete_details": nil, "usage": nil}
+	return responseSnapshot(s.id, s.model, status)
 }
 
 func (s *responsesStream) start(message object) error {

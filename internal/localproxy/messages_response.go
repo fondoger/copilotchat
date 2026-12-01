@@ -1,8 +1,6 @@
 package localproxy
 
 import (
-	"bufio"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -204,16 +202,10 @@ func responsesToMessage(response object, model string, context *messagesSearchCo
 func writeMessagesResponse(w http.ResponseWriter, response *http.Response, model string, stream bool, context *messagesSearchContext) {
 	w.Header().Set("Cache-Control", "no-store")
 	if response.StatusCode >= 400 {
-		data, _ := io.ReadAll(io.LimitReader(response.Body, MaxBody))
-		parsed, _ := decodeObject(data)
-		message := text(obj(parsed["error"])["message"])
-		if message == "" {
-			message = fmt.Sprintf("Upstream Responses request failed (%d)", response.StatusCode)
-		}
-		apiError(w, response.StatusCode, message)
+		apiError(w, response.StatusCode, readUpstreamError(response, "Responses"))
 		return
 	}
-	if strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream") {
+	if isEventStream(response) {
 		if stream {
 			s := newMessagesStream(w, model, context)
 			if err := readResponseEvents(response.Body, s.event); err != nil && !s.finished {
@@ -244,14 +236,9 @@ func writeMessagesResponse(w http.ResponseWriter, response *http.Response, model
 		writeMessageJSON(w, terminal, model, false, context)
 		return
 	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, MaxBody+1))
-	if err != nil || len(data) > MaxBody {
-		apiError(w, 502, "Could not read Responses reply")
-		return
-	}
-	parsed, err := decodeObject(data)
-	if err != nil {
-		apiError(w, 502, "Provider returned invalid Responses JSON")
+	parsed, errMsg := readUpstreamJSON(response, "Responses")
+	if errMsg != "" {
+		apiError(w, 502, errMsg)
 		return
 	}
 	writeMessageJSON(w, parsed, model, stream, context)
@@ -270,53 +257,12 @@ func writeMessageJSON(w http.ResponseWriter, response object, model string, stre
 		}
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(message)
+	writeJSON(w, message)
 }
 
-// Read complete SSE frames (including multi-line data), not transport chunks.
 func readResponseEvents(r io.Reader, event func(object) error) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 4096), MaxBody)
-	var data []string
-	size := 0
-	dispatch := func() error {
-		if len(data) == 0 {
-			return nil
-		}
-		payload := strings.Join(data, "\n")
-		data, size = nil, 0
-		if payload == "[DONE]" {
-			return nil
-		}
-		e, err := decodeObject([]byte(payload))
-		if err != nil {
-			return errors.New("Provider returned invalid Responses SSE JSON")
-		}
-		return event(e)
-	}
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			if err := dispatch(); err != nil {
-				return err
-			}
-			continue
-		}
-		if strings.HasPrefix(line, "data:") {
-			line = strings.TrimPrefix(line, "data:")
-			line = strings.TrimPrefix(line, " ")
-			size += len(line)
-			if size > MaxBody {
-				return errors.New("Responses SSE event exceeds 32 MiB")
-			}
-			data = append(data, line)
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return err
-	}
-	return dispatch()
+	_, err := readSSEObjects(r, "Responses", false, event)
+	return err
 }
 
 type messageBlock struct {
@@ -342,13 +288,7 @@ func newMessagesStream(w http.ResponseWriter, model string, context *messagesSea
 }
 
 func (s *messagesStream) send(kind string, value object) error {
-	s.w.Header().Set("Content-Type", "text/event-stream")
-	value["type"] = kind
-	data, _ := json.Marshal(value)
-	if _, err := fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", kind, data); err != nil {
-		return err
-	}
-	return http.NewResponseController(s.w).Flush()
+	return writeSSEEvent(s.w, kind, value)
 }
 
 func (s *messagesStream) start(response object) error {
@@ -384,14 +324,7 @@ func (s *messagesStream) delta(b *messageBlock, value string) error {
 		return errors.New("Responses sent a delta after closing its content block")
 	}
 	b.value.WriteString(value)
-	field, kind := "text", "text_delta"
-	if b.kind == "thinking" {
-		field, kind = "thinking", "thinking_delta"
-	}
-	if b.kind == "tool_use" {
-		field, kind = "partial_json", "input_json_delta"
-	}
-	return s.send("content_block_delta", object{"index": b.index, "delta": object{"type": kind, field: value}})
+	return s.send("content_block_delta", object{"index": b.index, "delta": anthropicBlockDelta(b.kind, value)})
 }
 
 func (s *messagesStream) fill(b *messageBlock, full string) error {

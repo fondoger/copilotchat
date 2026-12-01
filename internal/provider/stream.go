@@ -451,15 +451,9 @@ func (p *streamParser) anthropic(event string, data []byte) error {
 			}
 		case "thinking_delta":
 			p.reasoning(chunk.Delta.Thinking)
-			if block := p.blocks[chunk.Index]; block != nil {
-				prior, _ := block["thinking"].(string)
-				block["thinking"] = prior + chunk.Delta.Thinking
-			}
+			p.appendBlockString(chunk.Index, "thinking", chunk.Delta.Thinking)
 		case "signature_delta":
-			if block := p.blocks[chunk.Index]; block != nil {
-				prior, _ := block["signature"].(string)
-				block["signature"] = prior + chunk.Delta.Signature
-			}
+			p.appendBlockString(chunk.Index, "signature", chunk.Delta.Signature)
 		}
 	case "content_block_stop":
 		if err := p.closeBlock(chunk.Index); err != nil {

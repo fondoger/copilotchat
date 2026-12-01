@@ -1,84 +1,27 @@
 package localproxy
 
 import (
-	"bytes"
-	"compress/zlib"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"slices"
 	"strings"
 
 	"github.com/fondoger/copilotchat/internal/provider"
 )
 
-type object = map[string]any
-
-func text(v any) string { s, _ := v.(string); return s }
-func obj(v any) object  { o, _ := v.(map[string]any); return o }
-func array(v any) []any { a, _ := v.([]any); return a }
-func number(v any) int  { n, _ := v.(json.Number); i, _ := n.Int64(); return int(i) }
-func decodeObject(data []byte) (object, error) {
-	var o object
-	d := json.NewDecoder(bytes.NewReader(data))
-	d.UseNumber() // Tool arguments and schemas may contain integers above 2^53.
-	err := d.Decode(&o)
-	if err == nil && o == nil {
-		err = errors.New("expected a JSON object")
-	}
-	if err == nil {
-		var extra any
-		if d.Decode(&extra) != io.EOF {
-			err = errors.New("expected exactly one JSON object")
-		}
-	}
-	return o, err
-}
-
 const reasoningSignaturePrefix = "copilotchat-responses:"
-const reasoningSignatureZlib = "z1:"
 
 func reasoningSignature(item object) string {
-	data, _ := json.Marshal(item)
-	var compressed bytes.Buffer
-	// Huffman coding reliably removes Base64 redundancy in opaque ciphertext.
-	writer, _ := zlib.NewWriterLevel(&compressed, zlib.HuffmanOnly)
-	_, _ = writer.Write(data)
-	_ = writer.Close()
-	if len(reasoningSignatureZlib)+base64.RawStdEncoding.EncodedLen(compressed.Len()) < base64.RawStdEncoding.EncodedLen(len(data)) {
-		return reasoningSignaturePrefix + reasoningSignatureZlib + base64.RawStdEncoding.EncodeToString(compressed.Bytes())
-	}
-	return reasoningSignaturePrefix + base64.RawStdEncoding.EncodeToString(data)
+	return encodeZlibEnvelope(reasoningSignaturePrefix, item)
 }
 
 func restoreReasoning(signature string) (object, error) {
-	encoded, ok := strings.CutPrefix(signature, reasoningSignaturePrefix)
-	if !ok {
-		return nil, nil
+	item, matched, err := decodeZlibEnvelope(reasoningSignaturePrefix, "Responses thinking signature", signature)
+	if !matched || err != nil {
+		return nil, err
 	}
-	encoded, compressed := strings.CutPrefix(encoded, reasoningSignatureZlib)
-	data, err := base64.RawStdEncoding.DecodeString(encoded)
-	if err != nil {
-		return nil, errors.New("invalid Responses thinking signature")
-	}
-	if compressed {
-		reader, err := zlib.NewReader(bytes.NewReader(data))
-		if err != nil {
-			return nil, errors.New("invalid Responses thinking signature")
-		}
-		defer reader.Close()
-		data, err = io.ReadAll(io.LimitReader(reader, MaxBody+1))
-		if err != nil {
-			return nil, errors.New("invalid Responses thinking signature")
-		}
-		if len(data) > MaxBody {
-			return nil, errors.New("Responses thinking signature exceeds 32 MiB")
-		}
-	}
-	item, err := decodeObject(data)
-	if err != nil || text(item["type"]) != "reasoning" {
+	if text(item["type"]) != "reasoning" {
 		return nil, errors.New("invalid Responses reasoning item")
 	}
 	return item, nil
@@ -367,12 +310,8 @@ func convertMessagesRequest(body []byte, model provider.Model, explicit bool) ([
 			dst["parallel_tool_calls"] = !disabled
 		}
 	}
-	format := obj(obj(src["output_config"])["format"])
-	if format == nil {
-		format = obj(src["output_format"])
-	}
-	if text(format["type"]) == "json_schema" {
-		dst["text"] = object{"format": object{"type": "json_schema", "name": "response", "schema": format["schema"], "strict": true}}
+	if schema, ok := messagesJSONSchema(src); ok {
+		dst["text"] = object{"format": object{"type": "json_schema", "name": "response", "schema": schema, "strict": true}}
 	}
 	if err := searchContext.request(dst, original); err != nil {
 		return nil, false, nil, err
@@ -423,13 +362,9 @@ func responseContentPart(b object, role string) (object, error) {
 		}
 		return object{"type": kind, "text": text(b["text"])}, nil
 	case "image":
-		source := obj(b["source"])
-		url := text(source["url"])
-		if text(source["type"]) == "base64" {
-			url = "data:" + text(source["media_type"]) + ";base64," + text(source["data"])
-		}
-		if url == "" {
-			return nil, errors.New("image needs a URL or base64 source")
+		url, err := imageSourceURL(b)
+		if err != nil {
+			return nil, err
 		}
 		return object{"type": "input_image", "image_url": url}, nil
 	case "document":

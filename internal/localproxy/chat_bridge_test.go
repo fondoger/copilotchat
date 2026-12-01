@@ -635,3 +635,15 @@ func TestChatBridgeTruncatedToolOnLengthAndContentFilterRefusal(t *testing.T) {
 		t.Fatalf("refusal lost in Messages stream: %s", wRefM.Body.String())
 	}
 }
+
+func TestReadChatEventsSkipsEmptySSEFrames(t *testing.T) {
+	stream := "data: {\"n\":1}\n\ndata\n\ndata:\n\ndata: {\"n\":2}\n\ndata: [DONE]\n\n"
+	var got []int
+	done, err := readChatEvents(strings.NewReader(stream), func(c object) error {
+		got = append(got, number(c["n"]))
+		return nil
+	})
+	if err != nil || !done || len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Fatalf("readChatEvents() = (done=%v, err=%v, got=%v), want done=true, [1 2]", done, err, got)
+	}
+}

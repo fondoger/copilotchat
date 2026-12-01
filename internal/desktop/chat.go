@@ -27,24 +27,7 @@ func (a *app) send() bool {
 	if a.streaming || a.isWebChat(a.current()) || (text == "" && len(a.attachments) == 0) {
 		return false
 	}
-	if p := a.provider(a.selectedProviderID()); p != nil && p.Disabled {
-		a.status = "This conversation's provider is disabled. Enable it in Settings → Providers or choose another model."
-		return false
-	}
-	if a.selectedClient() == nil {
-		providerName := "a provider"
-		if p := a.provider(a.selectedProviderID()); p != nil {
-			providerName = p.Name
-		}
-		a.status = "Connect " + providerName + " in Settings → Providers first."
-		return false
-	}
-	model := a.selectedModel()
-	if model == "" {
-		a.status = "Choose a model in the top bar before sending."
-		return false
-	}
-	providerID := a.selectedProviderID()
+	providerID, model := a.selectedProviderID(), a.selectedModel()
 	effort, budget := a.reasoningSettings()
 	if err := a.replyConfigurationError(providerID, model, effort, budget); err != nil {
 		a.status = err.Error()
@@ -123,16 +106,21 @@ func (a *app) retryLast() {
 }
 
 func (a *app) replyConfigurationError(providerID, modelID, effort string, budget int) error {
-	if p := a.provider(providerID); p != nil && p.Disabled {
+	p := a.provider(providerID)
+	if p != nil && p.Disabled {
 		return errors.New("This conversation's provider is disabled. Enable it in Settings → Providers or choose another model.")
 	}
 	if a.clientForProvider(providerID) == nil {
-		return errors.New("Connect this conversation's provider in Settings → Providers first.")
+		name := "a provider"
+		if p != nil && p.Name != "" {
+			name = p.Name
+		}
+		return errors.New("Connect " + name + " in Settings → Providers first.")
 	}
 	if modelID == "" {
 		return errors.New("Choose a model in the top bar before sending.")
 	}
-	if p := a.provider(providerID); p == nil || !modelAllowed(p, modelID) {
+	if p == nil || !modelAllowed(p, modelID) {
 		return errors.New("This model is hidden for the selected provider. Choose another model or change its visibility in Providers.")
 	}
 	model, known := a.modelForProvider(providerID, modelID)
