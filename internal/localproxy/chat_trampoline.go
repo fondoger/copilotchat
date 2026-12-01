@@ -157,21 +157,25 @@ func (t *chatToolTrampoline) forcedToolMessage(targetName string) string {
 	)
 }
 
-// formatErrorSchemaReminder returns a deterministic schema reminder appended to
-// an errored deferred tool_result (is_error: true) so the model can correct
-// arguments without scrolling far back to the original discovery turn. Reading
-// t.expanded[name] guarantees only already-loaded tools are reminded and keeps
-// the rendered message byte-invariant across subsequent turns for prompt caching.
-func (t *chatToolTrampoline) formatErrorSchemaReminder(name string) string {
-	if t == nil || name == "" {
+const maxTrampolineErrorSchemaBytes = 16 * 1024
+
+// formatErrorSchemaReminder returns a deterministic schema reference appended
+// to an errored deferred tool_result (is_error: true) so the model can verify
+// arguments without scrolling far back to the original discovery turn. Using
+// the schema snapshotted at tool_use time guarantees only already-loaded tools
+// are reminded and keeps rendered history byte-invariant for prompt caching.
+func (t *chatToolTrampoline) formatErrorSchemaReminder(name, schema string) string {
+	if t == nil || name == "" || schema == "" {
 		return ""
 	}
-	schema := t.expanded[name]
-	if schema == "" {
-		return ""
+	if len(schema) > maxTrampolineErrorSchemaBytes {
+		return fmt.Sprintf(
+			"Deferred tool %q schema reference: if retrying, verify arguments against its schema loaded earlier and invoke via %q with {\"name\": %q, \"arguments\": { ... }}.",
+			name, t.name, name,
+		)
 	}
 	return fmt.Sprintf(
-		"Reminder for deferred tool %q: verify arguments against its schema and invoke via %q with {\"name\": %q, \"arguments\": { ... }}.\nSchema:\n%s",
+		"Deferred tool %q schema reference: if retrying, verify arguments against this schema and invoke via %q with {\"name\": %q, \"arguments\": { ... }}.\nSchema:\n%s",
 		name, t.name, name, schema,
 	)
 }

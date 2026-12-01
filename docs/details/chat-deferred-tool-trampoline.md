@@ -127,19 +127,26 @@ Required next tool call: invoke "<targetName>" using the "<trampolineName>" tool
 
 ### 5. 延迟工具调用报错时的 Schema 提醒（Anthropic Messages）
 
-在长对话中，延迟工具的首次内联定义可能距当前轮次很远；当客户端校验或执行该延迟工具失败并返回 `tool_result`（`is_error: true`）时，网关会在该错误结果末尾被动附带该工具当时生效的 schema 与调用格式，帮助模型直接在下一轮修正参数：
+在长对话中，延迟工具的首次内联定义可能距当前轮次很远；当客户端校验或执行该延迟工具失败并返回 `tool_result`（`is_error: true`）时，网关会在该错误结果末尾被动附带该工具当时生效的 schema 参考，便于模型在决定重试时直接核对参数：
 
 ```text
-Reminder for deferred tool "<name>": verify arguments against its schema and invoke via "<trampolineName>" with {"name": "<name>", "arguments": { ... }}.
+Deferred tool "<name>" schema reference: if retrying, verify arguments against this schema and invoke via "<trampolineName>" with {"name": "<name>", "arguments": { ... }}.
 Schema:
 <compact JSON>
 ```
 
+若该工具的规范化定义 JSON 超过 16 KiB，为避免大 schema 在多次重试中撑爆上下文窗口，仅附带单行提示：
+
+```text
+Deferred tool "<name>" schema reference: if retrying, verify arguments against its schema loaded earlier and invoke via "<trampolineName>" with {"name": "<name>", "arguments": { ... }}.
+```
+
 触发与格式规则：
 
-- 仅当 `tool_result` 带 `is_error: true`，对应的历史 `tool_use` 被分发工具包装，且目标延迟工具此前已在历史中展开（通过 `tool_reference` 或 `tool_addition`）时触发。
+- 回放 `assistant` 的 `tool_use` 时，若该调用经分发工具包装，则按 `tool_use.id` 快照当时已展开的规范化定义（`t.expanded[name]`）；遇到同名 `id` 的直接工具或消费完对应的 `tool_result` 后即移除记录。这使同一批并行 `tool_result` 的顺序和跨轮 `id` 复用都不会串用或泄漏尚未加载的定义。
+- 仅当 `tool_result` 带 `is_error: true` 且该调用在发出时已存在已展开定义（经 `tool_reference` 或 `tool_addition` 加载）时触发；同一条 `user` 消息内多个相同 `(name, schema)` 的并行失败仅在首次报错处展开一次。
 - `tool_result.content` 为字符串时，在 `[Tool error]\n<content>` 后以 `\n\n` 拼接提醒文本（`<content>` 为空串时输出 `[Tool error]\n\n<reminder>`）；为内容块数组（含多模态图片等）时，作为末尾的 `text` 块追加。
-- 附带的 `<compact JSON>` 复用该工具此前在历史中展开时生成的规范化定义（`t.expanded[name]`），生成结果确定，后续重试和对话轮次中该条错误消息的字节内容保持不变，不影响 Prompt Cache 前缀。
+- 提醒内容仅依赖调用发生前的历史状态且确定性生成，后续轮次的 Prompt Cache 前缀保持字节一致。
 - 未加载的延迟工具、直接工具以及成功返回（`is_error` 为 `false` 或省略）的 `tool_result` 均不附加提醒。
 - OpenAI Responses 协议的 `function_call_output` / `custom_tool_call_output` 在传输层没有 `is_error` 字段，因此该机制仅作用于 Anthropic Messages 桥接路径。
 

@@ -37,7 +37,11 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, *ch
 		}
 	}
 
-	deferredCallTarget := map[string]string{}
+	type deferredCallSnapshot struct {
+		name   string
+		schema string
+	}
+	pendingDeferredCalls := map[string]deferredCallSnapshot{}
 	for index, value := range array(src["messages"]) {
 		role, blocks, err := normalizeMessageBlocks(obj(value), index)
 		if err != nil {
@@ -82,6 +86,7 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, *ch
 
 		case "user":
 			var userParts []object
+			remindedErrors := map[deferredCallSnapshot]bool{}
 			flushUser := func() {
 				if len(userParts) > 0 {
 					messages = append(messages, object{"role": "user", "content": chatTextOrParts(userParts)})
@@ -97,7 +102,16 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, *ch
 					if id == "" {
 						return fail(errors.New("tool_result needs tool_use_id"))
 					}
-					toolContent, err := chatToolResultContent(block, definitions, model, trampoline, deferredCallTarget[id])
+					pending := pendingDeferredCalls[id]
+					delete(pendingDeferredCalls, id)
+					errorReminder := ""
+					if errorResult, _ := block["is_error"].(bool); errorResult && pending.name != "" && pending.schema != "" && !remindedErrors[pending] {
+						errorReminder = trampoline.formatErrorSchemaReminder(pending.name, pending.schema)
+						if errorReminder != "" {
+							remindedErrors[pending] = true
+						}
+					}
+					toolContent, err := chatToolResultContent(block, definitions, model, trampoline, errorReminder)
 					if err != nil {
 						return fail(err)
 					}
@@ -137,7 +151,10 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, *ch
 					callName := name
 					var encoded string
 					if trampoline.shouldWrapHistoryCall(name) {
-						deferredCallTarget[id] = name
+						pendingDeferredCalls[id] = deferredCallSnapshot{
+							name:   name,
+							schema: trampoline.expanded[name],
+						}
 						callName = trampoline.name
 						wrapped, err := trampoline.wrapArguments(name, args)
 						if err != nil {
@@ -145,6 +162,7 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, *ch
 						}
 						encoded = wrapped
 					} else {
+						delete(pendingDeferredCalls, id)
 						raw, err := json.Marshal(args)
 						if err != nil {
 							return fail(err)
@@ -368,11 +386,11 @@ func chatContentPart(b object) (object, error) {
 	return nil, fmt.Errorf("Messages content block %q cannot be converted to Chat Completions", text(b["type"]))
 }
 
-func chatToolResultContent(block object, definitions map[string]object, model provider.Model, trampoline *chatToolTrampoline, deferredTarget string) (any, error) {
+func chatToolResultContent(block object, definitions map[string]object, model provider.Model, trampoline *chatToolTrampoline, errorReminder string) (any, error) {
 	errorResult, _ := block["is_error"].(bool)
 	reminder := ""
-	if errorResult && deferredTarget != "" {
-		reminder = trampoline.formatErrorSchemaReminder(deferredTarget)
+	if errorResult {
+		reminder = errorReminder
 	}
 	if s, ok := block["content"].(string); ok {
 		if errorResult {
