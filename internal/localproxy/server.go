@@ -61,6 +61,7 @@ type Server struct {
 	profiles    map[string]*profileEntry
 	key         [32]byte
 	http        *http.Server
+	listener    net.Listener
 	address     string
 	err         error
 	closed      bool
@@ -169,6 +170,7 @@ func (s *Server) Start(port int) error {
 		return fmt.Errorf("could not listen on local port %d: %w", port, err)
 	}
 	s.address = listener.Addr().String()
+	s.listener = listener
 	s.http = &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
 	go func() {
 		err := s.http.Serve(listener)
@@ -201,10 +203,14 @@ func (s *Server) Close() {
 		profile.cancel()
 	}
 	s.profiles = make(map[string]*profileEntry)
-	server := s.http
+	server, listener := s.http, s.listener
 	s.mu.Unlock()
 	if server != nil {
 		_ = server.Close()
+	}
+	// Close the listener even if Serve has not registered it with http.Server yet.
+	if listener != nil {
+		_ = listener.Close()
 	}
 }
 
