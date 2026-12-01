@@ -1251,6 +1251,196 @@ func TestServerEndToEndChatTrampolineUnwrapsDeferredToolCall(t *testing.T) {
 	}
 }
 
+func TestChatTrampolineMessagesErrorSchemaReminder(t *testing.T) {
+	model := provider.Model{ID: "gemini-4-neon", Endpoint: "/chat/completions", Tools: true}
+	reqBody := `{
+		"model":"gemini-4-neon",
+		"max_tokens":128,
+		"tools":[
+			{"name":"ToolSearch","description":"Search","input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},
+			{"name":"SendMessage","description":"Send a message","defer_loading":true,"input_schema":{"type":"object","properties":{"recipient":{"type":"string"},"body":{"type":"string"}},"required":["recipient","body"]}},
+			{"name":"UploadImage","description":"Upload image","defer_loading":true,"input_schema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}},
+			{"name":"SecretTool","description":"Unloaded secret","defer_loading":true,"input_schema":{"type":"object","properties":{"secret":{"type":"string"}},"required":["secret"]}},
+			{"name":"invoke_deferred_tool","description":"Same-named deferred tool","defer_loading":true,"input_schema":{"type":"object","properties":{"flag":{"type":"boolean"}},"required":["flag"]}}
+		],
+		"messages":[
+			{"role":"user","content":"start"},
+			{"role":"assistant","content":[{"type":"tool_use","id":"ts1","name":"ToolSearch","input":{"query":"SendMessage"}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"ts1","content":[
+				{"type":"tool_reference","tool_name":"SendMessage"},
+				{"type":"tool_reference","tool_name":"UploadImage"},
+				{"type":"tool_reference","tool_name":"invoke_deferred_tool"}
+			]}]},
+			{"role":"assistant","content":[
+				{"type":"tool_use","id":"c_err_str","name":"SendMessage","input":{"recipient":"alice"}},
+				{"type":"tool_use","id":"c_err_dup","name":"SendMessage","input":{"recipient":"bob"}},
+				{"type":"tool_use","id":"c_err_mm","name":"UploadImage","input":{}},
+				{"type":"tool_use","id":"c_err_empty","name":"invoke_deferred_tool","input":{}},
+				{"type":"tool_use","id":"c_ok","name":"SendMessage","input":{"recipient":"alice","body":"hi"}},
+				{"type":"tool_use","id":"c_direct_err","name":"ToolSearch","input":{}},
+				{"type":"tool_use","id":"ts_parallel","name":"ToolSearch","input":{"query":"SecretTool"}},
+				{"type":"tool_use","id":"c_unloaded_err","name":"SecretTool","input":{}}
+			]},
+			{"role":"user","content":[
+				{"type":"tool_result","tool_use_id":"c_err_str","is_error":true,"content":"InputValidationError: missing body"},
+				{"type":"tool_result","tool_use_id":"c_err_dup","is_error":true,"content":"InputValidationError: missing body 2"},
+				{"type":"tool_result","tool_use_id":"c_err_mm","is_error":true,"content":[
+					{"type":"text","text":"bad payload"},
+					{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}
+				]},
+				{"type":"tool_result","tool_use_id":"c_err_empty","is_error":true,"content":""},
+				{"type":"tool_result","tool_use_id":"c_ok","content":"sent"},
+				{"type":"tool_result","tool_use_id":"c_direct_err","is_error":true,"content":"missing query"},
+				{"type":"tool_result","tool_use_id":"ts_parallel","content":[{"type":"tool_reference","tool_name":"SecretTool"}]},
+				{"type":"tool_result","tool_use_id":"c_unloaded_err","is_error":true,"content":"tool not loaded"}
+			]},
+			{"role":"assistant","content":[
+				{"type":"tool_use","id":"c_err_str","name":"ToolSearch","input":{}}
+			]},
+			{"role":"user","content":[
+				{"type":"tool_result","tool_use_id":"c_err_str","is_error":true,"content":"reused id direct error"}
+			]}
+		]
+	}`
+	out, _, _, err := messagesToChatRequest([]byte(reqBody), model)
+	if err != nil {
+		t.Fatalf("messagesToChatRequest: %v", err)
+	}
+	toolsByCallID := map[string][]object{}
+	for _, raw := range array(parsed(t, string(out))["messages"]) {
+		msg := obj(raw)
+		if text(msg["role"]) == "tool" {
+			id := text(msg["tool_call_id"])
+			toolsByCallID[id] = append(toolsByCallID[id], msg)
+		}
+	}
+
+	// 1. Errored deferred tool with string content gets conditional reference + schema.
+	strContent := text(toolsByCallID["c_err_str"][0]["content"])
+	if !strings.HasPrefix(strContent, "[Tool error]\nInputValidationError: missing body\n\nDeferred tool \"SendMessage\" schema reference: if retrying,") {
+		t.Fatalf("c_err_str missing conditional schema reference: %q", strContent)
+	}
+	if !strings.Contains(strContent, `"required":["recipient","body"]`) {
+		t.Fatalf("c_err_str missing SendMessage schema: %q", strContent)
+	}
+
+	// 2. Second parallel error for the same deferred tool in the same user batch is deduplicated.
+	if got := text(toolsByCallID["c_err_dup"][0]["content"]); got != "[Tool error]\nInputValidationError: missing body 2" {
+		t.Fatalf("c_err_dup should not duplicate schema in same batch: %q", got)
+	}
+
+	// 3. Errored deferred tool with multimodal content keeps image and appends reminder text part.
+	mmParts := array(toolsByCallID["c_err_mm"][0]["content"])
+	if len(mmParts) != 4 {
+		t.Fatalf("c_err_mm parts len = %d, want 4: %#v", len(mmParts), mmParts)
+	}
+	if text(obj(mmParts[2])["type"]) != "image_url" {
+		t.Fatalf("c_err_mm image part lost: %#v", mmParts)
+	}
+	lastMM := text(obj(mmParts[3])["text"])
+	if !strings.Contains(lastMM, `Deferred tool "UploadImage" schema reference:`) || !strings.Contains(lastMM, `"required":["url"]`) {
+		t.Fatalf("c_err_mm trailing reminder invalid: %q", lastMM)
+	}
+
+	// 4. Same-named deferred tool with empty string error content gets reminder with no extra blank break.
+	emptyContent := text(toolsByCallID["c_err_empty"][0]["content"])
+	if !strings.HasPrefix(emptyContent, "[Tool error]\n\nDeferred tool \"invoke_deferred_tool\" schema reference:") {
+		t.Fatalf("c_err_empty unexpected content: %q", emptyContent)
+	}
+	if !strings.Contains(emptyContent, `"flag"`) {
+		t.Fatalf("c_err_empty missing schema: %q", emptyContent)
+	}
+
+	// 5. Successful deferred tool gets no reminder.
+	if got := text(toolsByCallID["c_ok"][0]["content"]); got != "sent" {
+		t.Fatalf("c_ok content = %q, want %q", got, "sent")
+	}
+
+	// 6. Direct tool error gets no reminder.
+	if got := text(toolsByCallID["c_direct_err"][0]["content"]); got != "[Tool error]\nmissing query" {
+		t.Fatalf("c_direct_err content = %q, want %q", got, "[Tool error]\nmissing query")
+	}
+
+	// 7. Parallel ToolSearch returning first must not leak schema to a sibling call that ran before discovery.
+	if got := text(toolsByCallID["c_unloaded_err"][0]["content"]); got != "[Tool error]\ntool not loaded" {
+		t.Fatalf("c_unloaded_err leaked schema from parallel ToolSearch: %q", got)
+	}
+
+	// 8. Reused tool_use_id in a later turn for a direct tool must not inherit the earlier deferred tool.
+	if got := text(toolsByCallID["c_err_str"][1]["content"]); got != "[Tool error]\nreused id direct error" {
+		t.Fatalf("reused call ID leaked earlier deferred schema: %q", got)
+	}
+}
+
+func TestChatTrampolineErrorSchemaReminderSizeCap(t *testing.T) {
+	trampoline := newChatToolTrampoline(map[string]bool{"ToolSearch": true})
+	hugeSchema := `{"name":"HugeTool","parameters":{"type":"object","description":"` + strings.Repeat("x", maxTrampolineErrorSchemaBytes+1) + `"}}`
+	got := trampoline.formatErrorSchemaReminder("HugeTool", hugeSchema)
+	if !strings.Contains(got, `Deferred tool "HugeTool" schema reference: if retrying, verify arguments against its schema loaded earlier`) {
+		t.Fatalf("oversized schema should emit compact reference, got: %q", got)
+	}
+	if strings.Contains(got, "xxxx") {
+		t.Fatalf("oversized schema body should not be repeated in reminder")
+	}
+}
+
+func TestChatTrampolineErrorSchemaReminderChronologicalPrefix(t *testing.T) {
+	model := provider.Model{ID: "gemini-4-neon", Endpoint: "/chat/completions", Tools: true}
+	turn1 := `{
+		"model":"gemini-4-neon",
+		"max_tokens":128,
+		"tools":[
+			{"name":"ToolSearch","description":"Search","input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}
+		],
+		"messages":[
+			{"role":"user","content":"start"},
+			{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"Deploy","description":"Deploy service","input_schema":{"type":"object","properties":{"env":{"type":"string"}},"required":["env"]}}}}]},
+			{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Deploy","input":{}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","is_error":true,"content":"missing env"}]}
+		]
+	}`
+	turn2 := `{
+		"model":"gemini-4-neon",
+		"max_tokens":128,
+		"tools":[
+			{"name":"ToolSearch","description":"Search","input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}
+		],
+		"messages":[
+			{"role":"user","content":"start"},
+			{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"Deploy","description":"Deploy service","input_schema":{"type":"object","properties":{"env":{"type":"string"}},"required":["env"]}}}}]},
+			{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Deploy","input":{}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","is_error":true,"content":"missing env"}]},
+			{"role":"assistant","content":[{"type":"tool_use","id":"c2","name":"Deploy","input":{"env":"prod"}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"c2","content":"deployed"}]}
+		]
+	}`
+	out1, _, _, err := messagesToChatRequest([]byte(turn1), model)
+	if err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	out2, _, _, err := messagesToChatRequest([]byte(turn2), model)
+	if err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+	msgs1 := array(parsed(t, string(out1))["messages"])
+	msgs2 := array(parsed(t, string(out2))["messages"])
+	// Prefix of turn2 must be byte-identical to turn1 (preserving prompt cache across error recovery).
+	b1, _ := json.Marshal(msgs1)
+	b2Prefix, _ := json.Marshal(msgs2[:len(msgs1)])
+	if string(b1) != string(b2Prefix) {
+		t.Fatalf("prefix mutated across turns:\nturn1: %s\nturn2: %s", b1, b2Prefix)
+	}
+	// c1 error includes Deploy's schema reminder; c2 success does not.
+	c1Content := text(obj(msgs2[3])["content"])
+	c2Content := text(obj(msgs2[5])["content"])
+	if !strings.Contains(c1Content, `Deferred tool "Deploy" schema reference:`) || !strings.Contains(c1Content, `"required":["env"]`) {
+		t.Fatalf("c1 reminder missing Deploy schema: %q", c1Content)
+	}
+	if c2Content != "deployed" {
+		t.Fatalf("c2 content = %q, want %q", c2Content, "deployed")
+	}
+}
+
 func chatToolNames(raw any) []string {
 	list := array(raw)
 	names := make([]string, 0, len(list))
