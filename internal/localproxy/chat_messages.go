@@ -10,14 +10,15 @@ import (
 	"github.com/fondoger/copilotchat/internal/provider"
 )
 
-func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, error) {
+func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, *chatToolTrampoline, error) {
+	fail := func(err error) ([]byte, bool, *chatToolTrampoline, error) { return nil, false, nil, err }
 	src, stream, _, err := prepareMessagesRequest(body, false)
 	if err != nil {
-		return nil, false, err
+		return fail(err)
 	}
-	loadedTools, err := resolveMessagesTools(src)
+	definitions, tools, trampoline, err := prepareChatMessagesTools(src, model)
 	if err != nil {
-		return nil, false, err
+		return fail(err)
 	}
 
 	dst := object{"model": model.ID, "stream": stream}
@@ -29,18 +30,17 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, err
 	if system := src["system"]; system != nil {
 		instructions, err := systemText(system)
 		if err != nil {
-			return nil, false, err
+			return fail(err)
 		}
 		if instructions != "" {
 			messages = append(messages, object{"role": "system", "content": instructions})
 		}
 	}
 
-	var inlineTools []any
 	for index, value := range array(src["messages"]) {
 		role, blocks, err := normalizeMessageBlocks(obj(value), index)
 		if err != nil {
-			return nil, false, err
+			return fail(err)
 		}
 
 		switch role {
@@ -49,15 +49,25 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, err
 			for _, v := range blocks {
 				block := obj(v)
 				if role == "system" && block["type"] == "tool_addition" {
-					tool, err := convertChatToolAddition(block, model)
+					mapped, err := convertChatToolAddition(block, model)
 					if err != nil {
-						return nil, false, fmt.Errorf("messages[%d]: %w", index, err)
+						return fail(fmt.Errorf("messages[%d]: %w", index, err))
 					}
-					inlineTools = append(inlineTools, tool)
+					fn := obj(mapped["function"])
+					name := text(fn["name"])
+					if trampoline.direct[name] || trampoline.deferred[name] {
+						return fail(fmt.Errorf("duplicate tool name %q in tool_addition", name))
+					}
+					trampoline.deferred[name] = true
+					inline, err := trampoline.formatInlineTool(fn, "", "")
+					if err != nil {
+						return fail(fmt.Errorf("messages[%d]: %w", index, err))
+					}
+					parts = append(parts, inline)
 					continue
 				}
 				if text(block["type"]) != "text" {
-					return nil, false, fmt.Errorf("messages[%d]: only text blocks are supported for role %q", index, role)
+					return fail(fmt.Errorf("messages[%d]: only text blocks are supported for role %q", index, role))
 				}
 				if s := text(block["text"]); s != "" {
 					parts = append(parts, s)
@@ -84,21 +94,21 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, err
 					flushUser()
 					id := text(block["tool_use_id"])
 					if id == "" {
-						return nil, false, errors.New("tool_result needs tool_use_id")
+						return fail(errors.New("tool_result needs tool_use_id"))
 					}
-					toolContent, err := chatToolResultContent(block)
+					toolContent, err := chatToolResultContent(block, definitions, model, trampoline)
 					if err != nil {
-						return nil, false, err
+						return fail(err)
 					}
 					messages = append(messages, object{"role": "tool", "tool_call_id": id, "content": toolContent})
 				case "text", "image", "document":
 					part, err := chatContentPart(block)
 					if err != nil {
-						return nil, false, err
+						return fail(err)
 					}
 					userParts = append(userParts, part)
 				default:
-					return nil, false, fmt.Errorf("Messages content block %q cannot be converted to Chat Completions", text(block["type"]))
+					return fail(fmt.Errorf("Messages content block %q cannot be converted to Chat Completions", text(block["type"])))
 				}
 			}
 			flushUser()
@@ -117,28 +127,40 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, err
 				case "tool_use":
 					id, name := text(block["id"]), text(block["name"])
 					if id == "" || name == "" {
-						return nil, false, errors.New("invalid tool_use block")
+						return fail(errors.New("invalid tool_use block"))
 					}
 					args := block["input"]
 					if args == nil {
 						args = object{}
 					}
-					encoded, err := json.Marshal(args)
-					if err != nil {
-						return nil, false, err
+					callName := name
+					var encoded string
+					if trampoline.shouldWrapHistoryCall(name) {
+						callName = trampoline.name
+						wrapped, err := trampoline.wrapArguments(name, args)
+						if err != nil {
+							return fail(err)
+						}
+						encoded = wrapped
+					} else {
+						raw, err := json.Marshal(args)
+						if err != nil {
+							return fail(err)
+						}
+						encoded = string(raw)
 					}
 					toolCalls = append(toolCalls, object{
 						"id":   id,
 						"type": "function",
 						"function": object{
-							"name":      name,
-							"arguments": string(encoded),
+							"name":      callName,
+							"arguments": encoded,
 						},
 					})
 				case "thinking", "redacted_thinking":
 					opaque, rtext, matched, err := decodeChatReasoning(chatMessagesReasoningPrefix, model.ID, text(block["signature"]))
 					if err != nil {
-						return nil, false, err
+						return fail(err)
 					}
 					if matched {
 						if opaque != "" {
@@ -149,9 +171,9 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, err
 						}
 					}
 				case "server_tool_use", "tool_search_tool_result":
-					return nil, false, errors.New("hosted server tool history is not supported by the Chat Completions bridge")
+					return fail(errors.New("hosted server tool history is not supported by the Chat Completions bridge"))
 				default:
-					return nil, false, fmt.Errorf("Messages content block %q cannot be converted to Chat Completions", text(block["type"]))
+					return fail(fmt.Errorf("Messages content block %q cannot be converted to Chat Completions", text(block["type"])))
 				}
 			}
 			if len(texts) == 0 && len(toolCalls) == 0 && reasoningOpaque == "" && reasoningText == "" {
@@ -161,9 +183,8 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, err
 		}
 	}
 	if len(messages) == 0 {
-		return nil, false, errors.New("messages must contain at least one non-empty message")
+		return fail(errors.New("messages must contain at least one non-empty message"))
 	}
-	dst["messages"] = messages
 
 	if n := number(src["max_tokens"]); n > 0 {
 		if model.MaxOutputTokens > 0 {
@@ -187,37 +208,27 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, err
 		dst["reasoning_effort"] = effort
 	}
 
-	tools := []any{}
-	toolNames := map[string]bool{}
-	for _, value := range loadedTools {
-		tool := obj(value)
-		if tool["allowed_callers"] != nil {
-			return nil, false, errors.New("tool allowed_callers is not supported by the Chat Completions bridge")
-		}
-		mapped, err := chatFunctionTool(tool, model)
-		if err != nil {
-			return nil, false, err
-		}
-		name := text(obj(mapped["function"])["name"])
-		toolNames[name] = true
-		tools = append(tools, mapped)
-	}
-	for _, value := range inlineTools {
-		name := text(obj(obj(value)["function"])["name"])
-		if toolNames[name] {
-			return nil, false, fmt.Errorf("duplicate tool name %q in tool_addition", name)
-		}
-		toolNames[name] = true
-		tools = append(tools, value)
-	}
 	if len(tools) > 0 {
 		dst["tools"] = tools
 		if choice := obj(src["tool_choice"]); choice != nil {
+			var choiceErr error
 			mapped, parallel, err := mapMessagesToolChoice(choice, false, func(name string) object {
+				if trampoline != nil && !trampoline.direct[name] {
+					if !trampoline.deferred[name] {
+						choiceErr = fmt.Errorf("tool_choice names unavailable tool %q", name)
+						return nil
+					}
+					trampoline.forcedTool = name
+					messages = append(messages, object{"role": "system", "content": trampoline.forcedToolMessage(name)})
+					return object{"type": "function", "function": object{"name": trampoline.name}}
+				}
 				return object{"type": "function", "function": object{"name": name}}
 			})
 			if err != nil {
-				return nil, false, err
+				return fail(err)
+			}
+			if choiceErr != nil {
+				return fail(choiceErr)
 			}
 			dst["tool_choice"] = mapped
 			if parallel != nil {
@@ -225,6 +236,7 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, err
 			}
 		}
 	}
+	dst["messages"] = messages
 
 	if schema, ok := messagesJSONSchema(src); ok {
 		dst["response_format"] = object{
@@ -238,7 +250,74 @@ func messagesToChatRequest(body []byte, model provider.Model) ([]byte, bool, err
 	}
 
 	encoded, err := json.Marshal(dst)
-	return encoded, stream, err
+	return encoded, stream, trampoline, err
+}
+
+func prepareChatMessagesTools(src object, model provider.Model) (map[string]object, []any, *chatToolTrampoline, error) {
+	definitions := map[string]object{}
+	hasToolSearch, hasDeferred := false, false
+	for _, value := range array(src["tools"]) {
+		tool := obj(value)
+		name := text(tool["name"])
+		if name != "" {
+			if definitions[name] != nil {
+				return nil, nil, nil, fmt.Errorf("duplicate tool name %q", name)
+			}
+			definitions[name] = tool
+		}
+		if raw, exists := tool["defer_loading"]; exists {
+			b, ok := raw.(bool)
+			if !ok {
+				return nil, nil, nil, errors.New("tool defer_loading must be a boolean")
+			}
+			if b {
+				hasDeferred = true
+			}
+		}
+		if isClientToolSearchDefinition(tool) {
+			hasToolSearch = true
+		}
+	}
+	hasToolAddition := false
+	for _, value := range array(src["messages"]) {
+		message := obj(value)
+		if text(message["role"]) != "system" {
+			continue
+		}
+		for _, blockVal := range array(message["content"]) {
+			if obj(blockVal)["type"] == "tool_addition" {
+				hasToolAddition = true
+			}
+		}
+	}
+
+	useTrampoline := hasToolSearch || hasDeferred || hasToolAddition
+	tools := []any{}
+	directNames := map[string]bool{}
+	for _, value := range array(src["tools"]) {
+		tool := obj(value)
+		name := text(tool["name"])
+		if name == "DeferredToolPlaceholder" || tool["defer_loading"] == true {
+			continue
+		}
+		if tool["allowed_callers"] != nil {
+			return nil, nil, nil, errors.New("tool allowed_callers is not supported by the Chat Completions bridge")
+		}
+		mapped, err := chatFunctionTool(tool, model)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		fnName := text(obj(mapped["function"])["name"])
+		directNames[fnName] = true
+		tools = append(tools, mapped)
+	}
+
+	var trampoline *chatToolTrampoline
+	if useTrampoline {
+		trampoline = newChatToolTrampoline(directNames)
+		tools = append(tools, trampoline.chatToolDefinition())
+	}
+	return definitions, tools, trampoline, nil
 }
 
 func convertChatToolAddition(block object, model provider.Model) (object, error) {
@@ -287,7 +366,7 @@ func chatContentPart(b object) (object, error) {
 	return nil, fmt.Errorf("Messages content block %q cannot be converted to Chat Completions", text(b["type"]))
 }
 
-func chatToolResultContent(block object) (any, error) {
+func chatToolResultContent(block object, definitions map[string]object, model provider.Model, trampoline *chatToolTrampoline) (any, error) {
 	errorResult, _ := block["is_error"].(bool)
 	if s, ok := block["content"].(string); ok {
 		if errorResult {
@@ -300,7 +379,36 @@ func chatToolResultContent(block object) (any, error) {
 		parts = append(parts, object{"type": "text", "text": "[Tool error]"})
 	}
 	for _, value := range array(block["content"]) {
-		part, err := chatContentPart(obj(value))
+		item := obj(value)
+		if text(item["type"]) == "tool_reference" {
+			name := text(item["tool_name"])
+			def := definitions[name]
+			if def == nil || name == "DeferredToolPlaceholder" {
+				return nil, fmt.Errorf("unknown tool reference %q", name)
+			}
+			if kind := text(def["type"]); kind != "" && kind != "custom" {
+				return nil, fmt.Errorf("tool reference %q must refer to a client-side tool", name)
+			}
+			if trampoline == nil || trampoline.direct[name] {
+				parts = append(parts, object{"type": "text", "text": "Loaded tool: " + name})
+				continue
+			}
+			if def["allowed_callers"] != nil {
+				return nil, errors.New("tool allowed_callers is not supported by the Chat Completions bridge")
+			}
+			mapped, err := chatFunctionTool(def, model)
+			if err != nil {
+				return nil, err
+			}
+			trampoline.deferred[name] = true
+			inline, err := trampoline.formatInlineTool(obj(mapped["function"]), "", "")
+			if err != nil {
+				return nil, err
+			}
+			parts = append(parts, object{"type": "text", "text": inline})
+			continue
+		}
+		part, err := chatContentPart(item)
 		if err != nil {
 			return nil, err
 		}
@@ -330,7 +438,7 @@ func chatFinishToStopReason(finishReason string, hasTools, hasRefusal bool) stri
 	return "end_turn"
 }
 
-func chatCompletionToMessage(completion object, model, upstreamModel string) (object, error) {
+func chatCompletionToMessage(completion object, model, upstreamModel string, trampoline *chatToolTrampoline) (object, error) {
 	msg, finishReason, upstreamModel, err := extractChatChoice(completion, model, upstreamModel)
 	if err != nil {
 		return nil, err
@@ -368,6 +476,18 @@ func chatCompletionToMessage(completion object, model, upstreamModel string) (ob
 			return nil, errors.New("Chat Completions tool call is missing its name")
 		}
 		rawArgs := text(fn["arguments"])
+		if trampoline.isTrampoline(name) {
+			targetName, targetInput, _, err := trampoline.unwrapCall(rawArgs)
+			if err != nil {
+				if finishReason == "length" {
+					continue
+				}
+				return nil, err
+			}
+			content = append(content, object{"type": "tool_use", "id": id, "name": targetName, "input": targetInput})
+			hasTools = true
+			continue
+		}
 		if strings.TrimSpace(rawArgs) == "" {
 			rawArgs = "{}"
 		}
@@ -397,15 +517,15 @@ func chatCompletionToMessage(completion object, model, upstreamModel string) (ob
 	}, nil
 }
 
-func writeChatMessagesResponse(w http.ResponseWriter, response *http.Response, model, upstreamModel string, stream bool) {
+func writeChatMessagesResponse(w http.ResponseWriter, response *http.Response, model, upstreamModel string, stream bool, trampoline *chatToolTrampoline) {
 	writeChatBridgeResponse(w, response, stream, apiError,
-		func() chatBridgeStream { return newChatMessagesStream(w, model, upstreamModel) },
-		func(completion object, s bool) { writeChatMessageJSON(w, completion, model, upstreamModel, s) },
+		func() chatBridgeStream { return newChatMessagesStream(w, model, upstreamModel, trampoline) },
+		func(completion object, s bool) { writeChatMessageJSON(w, completion, model, upstreamModel, s, trampoline) },
 	)
 }
 
-func writeChatMessageJSON(w http.ResponseWriter, completion object, model, upstreamModel string, stream bool) {
-	message, err := chatCompletionToMessage(completion, model, upstreamModel)
+func writeChatMessageJSON(w http.ResponseWriter, completion object, model, upstreamModel string, stream bool, trampoline *chatToolTrampoline) {
+	message, err := chatCompletionToMessage(completion, model, upstreamModel, trampoline)
 	if err != nil {
 		apiError(w, 502, err.Error())
 		return
@@ -414,19 +534,20 @@ func writeChatMessageJSON(w http.ResponseWriter, completion object, model, upstr
 		writeJSON(w, message)
 		return
 	}
-	s := newChatMessagesStream(w, model, upstreamModel)
+	s := newChatMessagesStream(w, model, upstreamModel, trampoline)
 	if err := s.emitCompleteMessage(message); err != nil {
 		s.fail(err)
 	}
 }
 
 type chatToolAccum struct {
-	index   int
-	id      string
-	name    string
-	args    strings.Builder
-	started bool
-	block   *messageBlock
+	index    int
+	id       string
+	name     string
+	args     strings.Builder
+	started  bool
+	buffered bool
+	block    *messageBlock
 }
 
 type chatAccumulator struct {
@@ -510,6 +631,7 @@ type chatMessagesStream struct {
 	w                 http.ResponseWriter
 	model             string
 	upstreamModel     string
+	trampoline        *chatToolTrampoline
 	started, finished bool
 	blocks            []*messageBlock
 	active            *messageBlock
@@ -520,11 +642,20 @@ type chatMessagesStream struct {
 	signatureEmitted  bool
 }
 
-func newChatMessagesStream(w http.ResponseWriter, model, upstreamModel string) *chatMessagesStream {
+func newChatMessagesStream(w http.ResponseWriter, model, upstreamModel string, trampoline *chatToolTrampoline) *chatMessagesStream {
 	if upstreamModel == "" {
 		upstreamModel = model
 	}
-	return &chatMessagesStream{w: w, model: model, upstreamModel: upstreamModel, tools: map[int]*chatToolAccum{}}
+	return &chatMessagesStream{w: w, model: model, upstreamModel: upstreamModel, trampoline: trampoline, tools: map[int]*chatToolAccum{}}
+}
+
+func (s *chatMessagesStream) hasEarlierUnstartedTool(idx int) bool {
+	for i := 0; i < idx; i++ {
+		if acc := s.tools[i]; acc == nil || !acc.started {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *chatMessagesStream) send(kind string, value object) error {
@@ -652,7 +783,15 @@ func (s *chatMessagesStream) chunk(c object) error {
 			s.tools[idx] = acc
 		}
 		newArgs := applyChatToolDelta(tc, &acc.id, &acc.name, &acc.args, acc.started)
-		if !acc.started && acc.name != "" && acc.args.Len() > 0 {
+		// Wait until arguments begin (or finish) before announcing a tool_use
+		// block so split name/id preamble chunks complete before publication.
+		// Buffer trampoline calls (and any later tool calls behind them) until
+		// finish so the wrapped payload can be unwrapped in upstream order.
+		if !acc.started && !acc.buffered && acc.name != "" && acc.args.Len() > 0 {
+			if s.trampoline.isTrampoline(acc.name) || s.hasEarlierUnstartedTool(idx) {
+				acc.buffered = true
+				continue
+			}
 			if acc.id == "" {
 				acc.id = "toolu_" + provider.RequestID()
 			}
@@ -684,6 +823,30 @@ func (s *chatMessagesStream) finish() error {
 	for _, k := range orderedInts(s.tools) {
 		acc := s.tools[k]
 		if acc.name == "" {
+			continue
+		}
+		if s.trampoline.isTrampoline(acc.name) {
+			targetName, _, targetArgsJSON, err := s.trampoline.unwrapCall(acc.args.String())
+			if err != nil {
+				if s.finishReason == "length" {
+					continue
+				}
+				return err
+			}
+			if acc.id == "" {
+				acc.id = "toolu_" + provider.RequestID()
+			}
+			b, err := s.openToolBlock(object{"type": "tool_use", "id": acc.id, "name": targetName, "input": object{}})
+			if err != nil {
+				return err
+			}
+			if err := s.delta(b, targetArgsJSON); err != nil {
+				return err
+			}
+			if err := s.closeBlock(b); err != nil {
+				return err
+			}
+			hasTools = true
 			continue
 		}
 		hasTools = true

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"maps"
 	"strings"
+
+	"github.com/fondoger/copilotchat/internal/provider"
 )
 
 func usesNativeToolSearch(modelID string) bool {
@@ -15,8 +17,10 @@ func usesNativeToolSearch(modelID string) bool {
 }
 
 type toolSearchOptions struct {
-	replay bool
-	native bool
+	replay     bool
+	native     bool
+	trampoline bool
+	model      provider.Model
 }
 
 type toolIdentity struct {
@@ -24,8 +28,10 @@ type toolIdentity struct {
 }
 
 type toolSearchContext struct {
-	aliases map[string]toolIdentity
-	names   map[toolIdentity]string
+	aliases        map[string]toolIdentity
+	names          map[toolIdentity]string
+	trampoline     *chatToolTrampoline
+	deferredCustom map[string]bool
 }
 
 func newToolSearchContext() *toolSearchContext {
@@ -113,11 +119,21 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 		return nil, nil // Native Responses owns client/server discovery and namespace replay.
 	}
 	original := array(src["input"])
-	relevant, searchDeclared := false, false
+	relevant, searchDeclared, hasDeferred := false, false, false
 	for _, v := range array(src["tools"]) {
 		t := obj(v)
 		if t["type"] == "tool_search" {
 			searchDeclared = true
+		}
+		if t["defer_loading"] == true {
+			hasDeferred = true
+		}
+		if t["type"] == "namespace" {
+			for _, member := range array(t["tools"]) {
+				if obj(member)["defer_loading"] == true {
+					hasDeferred = true
+				}
+			}
 		}
 		if t["type"] == "tool_search" || t["type"] == "namespace" || t["defer_loading"] == true {
 			relevant = true
@@ -129,6 +145,7 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 			relevant = true
 		}
 	}
+	useTrampoline := options.trampoline && (searchDeclared || hasDeferred)
 	var c *toolSearchContext
 	if relevant {
 		c = newToolSearchContext()
@@ -281,7 +298,10 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 	tools := []any{}
 	seen := map[toolIdentity]bool{}
 	available := map[string]bool{}
-	emit := func(d definition) error {
+	directNames := map[string]bool{}
+	deferredLoaded := map[string]bool{}
+	deferredCustom := map[string]bool{}
+	emit := func(d definition, fromHistory bool) error {
 		t := cloneToolObject(d.tool)
 		switch d.id.kind {
 		case "tool_search":
@@ -298,13 +318,31 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 			t["type"], t["name"] = "function", alias
 			delete(t, "execution")
 		case "function", "custom":
+			alias := c.names[d.id]
+			if useTrampoline && (fromHistory || t["defer_loading"] == true) {
+				if t["defer_loading"] == true && !loaded[d.id] {
+					return nil
+				}
+				if !directNames[alias] {
+					if _, isCustom, err := responsesToolToChatFunction(d.tool, alias, options.model); err != nil {
+						return err
+					} else if isCustom {
+						deferredCustom[alias] = true
+					}
+					available[alias] = true
+					deferredLoaded[alias] = true
+				}
+				return nil
+			}
 			if t["defer_loading"] == true && !loaded[d.id] {
 				return nil
 			}
-			t["name"] = c.names[d.id]
+			t["name"] = alias
 		}
 		delete(t, "defer_loading")
-		available[text(t["name"])] = true
+		alias := text(t["name"])
+		available[alias] = true
+		directNames[alias] = true
 		if !seen[d.id] {
 			tools = append(tools, t)
 			seen[d.id] = true
@@ -317,7 +355,7 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 			return nil, fmt.Errorf("duplicate tool declaration %q", d.id.name)
 		}
 		declared[d.id] = true
-		if err := emit(d); err != nil {
+		if err := emit(d, false); err != nil {
 			return nil, err
 		}
 	}
@@ -325,12 +363,22 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 	// but do not resurrect its entire tool catalog.
 	if searchDeclared {
 		for _, d := range historical {
-			if err := emit(d); err != nil {
+			if err := emit(d, true); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if _, exists := src["tools"]; exists {
+	var trampoline *chatToolTrampoline
+	if useTrampoline {
+		trampoline = newChatToolTrampoline(directNames)
+		for name := range deferredLoaded {
+			trampoline.deferred[name] = true
+		}
+		tools = append(tools, trampoline.responsesToolDefinition())
+		c.trampoline = trampoline
+		c.deferredCustom = deferredCustom
+	}
+	if _, exists := src["tools"]; exists || len(tools) > 0 {
 		src["tools"] = tools
 	}
 
@@ -350,21 +398,84 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 			if err != nil {
 				return nil, err
 			}
-			loadedNames := []string{}
-			for _, d := range definitions {
-				loadedNames = append(loadedNames, c.names[d.id])
-
+			if useTrampoline {
+				outputText := "Tools loaded by client search: []"
+				if len(definitions) > 0 {
+					sections := make([]string, 0, len(definitions))
+					for _, d := range definitions {
+						alias := c.names[d.id]
+						if directNames[alias] {
+							sections = append(sections, fmt.Sprintf("Tool %q is already available directly in the top-level tool list.", alias))
+							continue
+						}
+						if !deferredLoaded[alias] {
+							sections = append(sections, fmt.Sprintf("Historical tool search result %q (not currently available).", alias))
+							continue
+						}
+						fn, _, err := responsesToolToChatFunction(d.tool, alias, options.model)
+						if err != nil {
+							return nil, err
+						}
+						inline, err := trampoline.formatInlineTool(fn, d.id.namespace, d.id.name)
+						if err != nil {
+							return nil, err
+						}
+						sections = append(sections, inline)
+					}
+					outputText = strings.Join(sections, "\n\n")
+				}
+				mapped = object{"type": "function_call_output", "call_id": item["call_id"], "output": outputText}
+			} else {
+				loadedNames := []string{}
+				for _, d := range definitions {
+					loadedNames = append(loadedNames, c.names[d.id])
+				}
+				data, _ := json.Marshal(loadedNames)
+				mapped = object{"type": "function_call_output", "call_id": item["call_id"], "output": "Tools loaded by client search: " + string(data)}
 			}
-			data, _ := json.Marshal(loadedNames)
-			mapped = object{"type": "function_call_output", "call_id": item["call_id"], "output": "Tools loaded by client search: " + string(data)}
 		case "function_call", "custom_tool_call":
 			kind := "function"
 			if item["type"] == "custom_tool_call" {
 				kind = "custom"
 			}
-			mapped = cloneToolObject(item)
-			mapped["name"] = c.names[toolIdentity{text(item["namespace"]), text(item["name"]), kind}]
-			delete(mapped, "namespace")
+			alias := c.names[toolIdentity{text(item["namespace"]), text(item["name"]), kind}]
+			if useTrampoline && trampoline.shouldWrapHistoryCall(alias) {
+				var wrapped string
+				if kind == "custom" {
+					rawInput, ok := item["input"].(string)
+					if !ok {
+						return nil, errors.New("custom tool input must be text")
+					}
+					var err error
+					wrapped, err = trampoline.wrapArguments(alias, object{"input": rawInput})
+					if err != nil {
+						return nil, err
+					}
+				} else {
+					rawArgs := text(item["arguments"])
+					if strings.TrimSpace(rawArgs) == "" {
+						rawArgs = "{}"
+					}
+					parsedArgs, err := decodeObject([]byte(rawArgs))
+					if err != nil {
+						return nil, fmt.Errorf("function_call has invalid arguments JSON: %w", err)
+					}
+					wrapped, err = trampoline.wrapArguments(alias, parsedArgs)
+					if err != nil {
+						return nil, err
+					}
+				}
+				mapped = object{
+					"type":      "function_call",
+					"call_id":   item["call_id"],
+					"name":      trampoline.name,
+					"arguments": wrapped,
+				}
+			} else {
+				mapped = cloneToolObject(item)
+				mapped["name"] = alias
+				delete(mapped, "namespace")
+			}
 		}
 		converted = append(converted, mapped)
 
@@ -386,6 +497,13 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 			return nil, errors.New("tool_choice names an unavailable tool")
 		}
 		choice = cloneToolObject(choice)
+		if useTrampoline && !directNames[alias] {
+			trampoline.forcedTool = alias
+			choice["type"] = "function"
+			choice["name"] = trampoline.name
+			delete(choice, "namespace")
+			return choice, nil
+		}
 		choice["name"] = alias
 		if kind == "tool_search" {
 			choice["type"] = "function"

@@ -13,9 +13,15 @@ import (
 
 func responsesToChatRequest(body []byte, model provider.Model) ([]byte, bool, *responsesBridge, error) {
 	fail := func(err error) ([]byte, bool, *responsesBridge, error) { return nil, false, nil, err }
-	src, stream, _, bridge, err := prepareResponsesRequest(body, "Chat Completions bridge", toolSearchOptions{})
+	src, stream, _, bridge, err := prepareResponsesRequest(body, "Chat Completions bridge", toolSearchOptions{trampoline: true, model: model})
 	if err != nil {
 		return fail(err)
+	}
+	if bridge.tools != nil {
+		bridge.trampoline = bridge.tools.trampoline
+		for name := range bridge.tools.deferredCustom {
+			bridge.custom[name] = true
+		}
 	}
 
 	dst := object{"model": model.ID, "stream": stream}
@@ -286,9 +292,53 @@ func responsesToChatRequest(body []byte, model provider.Model) ([]byte, bool, *r
 	if len(messages) == 0 || len(pending) > 0 {
 		return fail(errors.New("input needs a conversation with completed client tool results"))
 	}
+	if bridge.trampoline != nil && bridge.trampoline.forcedTool != "" {
+		messages = append(messages, object{"role": "system", "content": bridge.trampoline.forcedToolMessage(bridge.trampoline.forcedTool)})
+	}
 	dst["messages"] = messages
 	data, err := json.Marshal(dst)
 	return data, stream, bridge, err
+}
+
+func responsesToolToChatFunction(tool object, alias string, model provider.Model) (object, bool, error) {
+	kind := text(tool["type"])
+	if alias == "" {
+		alias = text(tool["name"])
+	}
+	switch kind {
+	case "function", "custom":
+		if alias == "" {
+			return nil, false, errors.New("tool needs a name")
+		}
+		fn := object{"name": alias}
+		if desc := text(tool["description"]); desc != "" {
+			fn["description"] = desc
+		}
+		if tool["strict"] == true {
+			if !model.StructuredOutputs {
+				return nil, false, errors.New("model does not advertise strict tool schemas")
+			}
+			fn["strict"] = true
+		}
+		if kind == "function" {
+			if obj(tool["parameters"]) == nil {
+				return nil, false, errors.New("function parameters must be a JSON schema object")
+			}
+			fn["parameters"] = normalizeChatToolSchema(tool["parameters"])
+			return fn, false, nil
+		}
+		schema, desc, err := customToolSchemaAndDescription(tool)
+		if err != nil {
+			return nil, false, err
+		}
+		fn["parameters"] = schema
+		if desc != "" {
+			fn["description"] = desc
+		}
+		return fn, true, nil
+	default:
+		return nil, false, fmt.Errorf("Responses tool %q is not supported by the Chat Completions bridge", kind)
+	}
 }
 
 func extractResponsesTextPart(p object) (string, bool) {
@@ -359,6 +409,13 @@ func chatToolToResponseItem(id, name, rawArgs string, bridge *responsesBridge) (
 	}
 	if name == "" {
 		return nil, errors.New("Chat Completions tool call is missing its name")
+	}
+	if bridge != nil && bridge.trampoline.isTrampoline(name) {
+		targetName, _, targetArgsJSON, err := bridge.trampoline.unwrapCall(rawArgs)
+		if err != nil {
+			return nil, err
+		}
+		name, rawArgs = targetName, targetArgsJSON
 	}
 	if strings.TrimSpace(rawArgs) == "" {
 		rawArgs = "{}"
@@ -560,6 +617,9 @@ func (s *chatResponsesStream) ensureStarted() error {
 func (s *chatResponsesStream) isDeferredTool(name string) bool {
 	if s.bridge == nil {
 		return false
+	}
+	if s.bridge.trampoline.isTrampoline(name) {
+		return true
 	}
 	if s.bridge.custom[name] {
 		return true

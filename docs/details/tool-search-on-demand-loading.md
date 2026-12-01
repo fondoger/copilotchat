@@ -361,6 +361,10 @@ GitHub Copilot 的 Grok 4.7 使用 Responses API，两个客户端采用不同�
 
 Claude 首轮可能只提交部分工具定义，网关只能转换已经收到的目录。发现新工具时，顶层工具表变化可能影响缓存前缀；后续请求仍可能命中缓存。原生搜索的支持情况与缓存命中率须分别验证，token 成本也不能仅由命中率判断。
 
+### Chat Completions 上游
+
+仅提供 `/chat/completions` 的上游（如 GitHub Copilot `gemini-4-neon`）没有原生动态工具加载协议，且顶层 `tools` 任何增改都会使隐式前缀缓存失效。Messages → Chat 与 Responses → Chat 桥接在检测到动态工具发现特征时，通过固定分发工具 `invoke_deferred_tool` 锁定顶层 `tools`，并在历史原位展开延迟工具 schema、在响应侧透明解包。完整机制、引导 Prompt 原文与实测数据见[Chat Completions 桥接的延迟工具固定分发](chat-deferred-tool-trampoline.md)。
+
 ## 五、实测记录与验证边界
 
 以下保留 2026-10-26 的既有实测记录。测试直接使用现有认证客户端访问 GitHub Copilot，工具定义随机生成、无副作用，不访问真实文件或执行真实函数。
