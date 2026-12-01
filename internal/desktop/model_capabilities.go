@@ -146,7 +146,19 @@ func thinkingSettingsError(model provider.Model, effort string, budget int) erro
 	return nil
 }
 
+func (a *app) rememberModelThinking(providerID, modelID, effort string, budget int) {
+	p := a.provider(providerID)
+	if p == nil || modelID == "" {
+		return
+	}
+	if p.ModelThinking == nil {
+		p.ModelThinking = make(map[string]store.ThinkingSettings)
+	}
+	p.ModelThinking[modelID] = store.ThinkingSettings{ReasoningEffort: effort, ThinkingBudgetTokens: budget}
+}
+
 func (a *app) setReasoningSettings(effort string, budget int) {
+	a.rememberModelThinking(a.selectedProviderID(), a.selectedModel(), effort, budget)
 	// Opening an older conversation does not change the default model for new
 	// chats, so its thinking choice must not overwrite that model's defaults.
 	if a.selectedProviderID() == a.state.Settings.ActiveProviderID && a.selectedModel() == a.state.Settings.Model {
