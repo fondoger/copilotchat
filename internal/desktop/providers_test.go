@@ -191,6 +191,44 @@ func TestProviderAccountLookupFailureIsVisibleAndCannotLabelANewAccount(t *testi
 	}
 }
 
+func TestModelThinkingSelectionSurvivesSwitchesAndReload(t *testing.T) {
+	a := providerTestApp(t)
+	a.state.Settings.Model = "same"
+	a.state.Settings.ReasoningEffort = "low" // Existing snapshots have no per-model preferences.
+	a.state.ActiveID = "chat"
+	a.state.Conversations = []store.Conversation{{ID: "chat", ProviderID: store.DefaultProviderID, Model: "same", ReasoningEffort: "low"}}
+
+	a.chooseModel("work", "same")
+	if effort, budget := a.reasoningSettings(); effort != "" || budget != 0 {
+		t.Fatalf("another provider inherited thinking settings: %q, %d", effort, budget)
+	}
+	a.setReasoningSettings("", 4096)
+	a.chooseModel(store.DefaultProviderID, "same")
+	if effort, budget := a.reasoningSettings(); effort != "low" || budget != 0 {
+		t.Fatalf("original model settings not restored: %q, %d", effort, budget)
+	}
+	a.chooseModel("work", "same")
+	if effort, budget := a.reasoningSettings(); effort != "" || budget != 4096 {
+		t.Fatalf("other provider's thinking budget not restored: %q, %d", effort, budget)
+	}
+
+	loaded, err := a.storage.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.state = loaded
+	a.chooseModel(store.DefaultProviderID, "same")
+	if effort, budget := a.reasoningSettings(); effort != "low" || budget != 0 {
+		t.Fatalf("model settings lost after reload: %q, %d", effort, budget)
+	}
+	a.setReasoningSettings("", 0)
+	a.chooseModel("work", "same")
+	a.chooseModel(store.DefaultProviderID, "same")
+	if effort, budget := a.reasoningSettings(); effort != "" || budget != 0 {
+		t.Fatalf("default selection was not remembered: %q, %d", effort, budget)
+	}
+}
+
 func TestProviderSelectionAndVisibilityKeepIdenticalModelIDsSeparate(t *testing.T) {
 	a := providerTestApp(t)
 	a.state.ActiveID = "chat"

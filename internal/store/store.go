@@ -100,18 +100,24 @@ type ForwardProfile struct {
 }
 
 type Provider struct {
-	PluginRepoID        int64     `json:"pluginRepoId,omitempty"`
-	PluginSource        string    `json:"pluginSource,omitempty"` // Canonical installation source; never rebind an existing account to a different publisher.
-	ExperimentalAPIMode bool      `json:"experimentalApiMode,omitempty"`
-	Disabled            bool      `json:"disabled,omitempty"`
-	ModelsRefreshedAt   time.Time `json:"modelsRefreshedAt,omitempty"`
-	ID                  string    `json:"id"`
-	Kind                string    `json:"kind"`
-	Name                string    `json:"name"`
-	Host                string    `json:"host"`
-	Login               string    `json:"login,omitempty"`
-	DisabledModels      []string  `json:"disabledModels,omitempty"`
-	PinnedModels        []string  `json:"pinnedModels,omitempty"`
+	PluginRepoID        int64                       `json:"pluginRepoId,omitempty"`
+	PluginSource        string                      `json:"pluginSource,omitempty"` // Canonical installation source; never rebind an existing account to a different publisher.
+	ExperimentalAPIMode bool                        `json:"experimentalApiMode,omitempty"`
+	Disabled            bool                        `json:"disabled,omitempty"`
+	ModelsRefreshedAt   time.Time                   `json:"modelsRefreshedAt,omitempty"`
+	ID                  string                      `json:"id"`
+	Kind                string                      `json:"kind"`
+	Name                string                      `json:"name"`
+	Host                string                      `json:"host"`
+	Login               string                      `json:"login,omitempty"`
+	DisabledModels      []string                    `json:"disabledModels,omitempty"`
+	PinnedModels        []string                    `json:"pinnedModels,omitempty"`
+	ModelThinking       map[string]ThinkingSettings `json:"modelThinking,omitempty"`
+}
+
+type ThinkingSettings struct {
+	ReasoningEffort      string `json:"reasoningEffort,omitempty"`
+	ThinkingBudgetTokens int    `json:"thinkingBudgetTokens,omitempty"`
 }
 
 // Only pre-kind snapshots may omit the GitHub kind. An unrecognized, nonempty

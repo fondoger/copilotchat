@@ -334,8 +334,18 @@ func (a *app) finishChatProvider(providerID, modelID string, webUnused bool) {
 	wasWeb := a.isWebChat(chat)
 	cross := chat != nil && (wasWeb != web || wasWeb && chat.ProviderID != providerID)
 	reuse := chat != nil && len(chat.Messages) == 0 && chat.WebURL == "" && (!wasWeb || webUnused)
+	if p := a.provider(a.state.Settings.ActiveProviderID); p != nil && a.state.Settings.Model != "" {
+		if _, ok := p.ModelThinking[a.state.Settings.Model]; !ok {
+			a.rememberModelThinking(p.ID, a.state.Settings.Model, a.state.Settings.ReasoningEffort, a.state.Settings.ThinkingBudgetTokens)
+		}
+	}
+	if !wasWeb {
+		effort, budget := a.reasoningSettings()
+		a.rememberModelThinking(a.selectedProviderID(), a.selectedModel(), effort, budget)
+	}
+	thinking := provider.ModelThinking[modelID]
 	a.state.Settings.ActiveProviderID, a.state.Settings.Model = providerID, modelID
-	a.state.Settings.ReasoningEffort, a.state.Settings.ThinkingBudgetTokens = "", 0
+	a.state.Settings.ReasoningEffort, a.state.Settings.ThinkingBudgetTokens = thinking.ReasoningEffort, thinking.ThinkingBudgetTokens
 	if cross && !reuse || chat == nil && web {
 		a.newChat()
 	} else if chat != nil && (!web || cross) {
@@ -348,8 +358,9 @@ func (a *app) finishChatProvider(providerID, modelID string, webUnused bool) {
 			}
 			a.parkWebChat()
 		}
-		chat.ProviderID, chat.Model, chat.ReasoningEffort = providerID, modelID, ""
-		chat.ThinkingBudgetTokens, chat.WebKind = 0, ""
+		chat.ProviderID, chat.Model = providerID, modelID
+		chat.ReasoningEffort, chat.ThinkingBudgetTokens = thinking.ReasoningEffort, thinking.ThinkingBudgetTokens
+		chat.WebKind = ""
 		chat.Mode = "native"
 		chat.NativeSearch = false
 		if web {
