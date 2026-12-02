@@ -542,6 +542,48 @@ func extractChatChoice(completion object, model, upstreamModel string) (msg obje
 	return msg, text(choice["finish_reason"]), upstreamModel, nil
 }
 
+const anthropicBillingHeaderPrefix = "x-anthropic-billing-header:"
+
+func isAnthropicBillingHeaderText(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	return strings.HasPrefix(trimmed, anthropicBillingHeaderPrefix) && !strings.ContainsAny(trimmed, "\r\n")
+}
+
+// Claude Code and Claude Desktop prepend an Anthropic-only billing metadata
+// block to system prompts. Strip it on translated routes so non-Anthropic
+// upstreams do not see it and session-specific suffixes do not bust prefix caches.
+func stripAnthropicBillingHeader(src object) {
+	system, ok := src["system"]
+	if !ok || system == nil {
+		return
+	}
+	if s, ok := system.(string); ok {
+		if isAnthropicBillingHeaderText(s) {
+			delete(src, "system")
+		}
+		return
+	}
+	blocks := array(system)
+	if blocks == nil {
+		return
+	}
+	filtered := make([]any, 0, len(blocks))
+	for _, value := range blocks {
+		block := obj(value)
+		if text(block["type"]) == "text" && isAnthropicBillingHeaderText(text(block["text"])) {
+			continue
+		}
+		filtered = append(filtered, value)
+	}
+	if len(filtered) == 0 {
+		delete(src, "system")
+		return
+	}
+	if len(filtered) != len(blocks) {
+		src["system"] = filtered
+	}
+}
+
 func prepareMessagesRequest(body []byte, explicitCache bool) (object, bool, *bridgeCache, error) {
 	src, err := decodeObject(body)
 	if err != nil {
@@ -554,6 +596,7 @@ func prepareMessagesRequest(body []byte, explicitCache bool) (object, bool, *bri
 	if err := validateMessagesBridgeFeatures(src); err != nil {
 		return nil, false, nil, err
 	}
+	stripAnthropicBillingHeader(src)
 	cache, err := newBridgeCache(src, true)
 	if err != nil {
 		return nil, false, nil, err
