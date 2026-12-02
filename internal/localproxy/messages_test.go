@@ -520,3 +520,124 @@ func TestConvertedStreamFlushAndCancellation(t *testing.T) {
 		t.Fatal("bridge failed to cancel revoked provider")
 	}
 }
+
+func TestMessagesTranslationStripsAnthropicBillingHeader(t *testing.T) {
+	reqWithHeader := func(hash string) []byte {
+		return []byte(fmt.Sprintf(`{
+			"model": "public/model",
+			"stream": false,
+			"system": [
+				{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.332.%s; cc_entrypoint=sdk-cli;"},
+				{"type": "text", "text": "You are a Claude agent.", "cache_control": {"type": "ephemeral"}},
+				{"type": "text", "text": "Follow instructions."}
+			],
+			"messages": [{"role": "user", "content": "hi"}]
+		}`, hash))
+	}
+
+	chatModel := provider.Model{ID: "gemini-4-neon", Endpoint: "/chat/completions"}
+	chatA, _, _, err := messagesToChatRequest(reqWithHeader("5a7"), chatModel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chatB, _, _, err := messagesToChatRequest(reqWithHeader("137"), chatModel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(chatA) != string(chatB) {
+		t.Fatalf("different billing header hashes changed translated chat payload:\nA: %s\nB: %s", chatA, chatB)
+	}
+	if strings.Contains(string(chatA), "x-anthropic-billing-header") {
+		t.Fatalf("billing header leaked into chat completions request: %s", chatA)
+	}
+	chatMsgs := array(parsed(t, string(chatA))["messages"])
+	if len(chatMsgs) != 2 || text(obj(chatMsgs[0])["role"]) != "system" || text(obj(chatMsgs[0])["content"]) != "You are a Claude agent.\n\nFollow instructions." {
+		t.Fatalf("unexpected chat system message: %s", chatA)
+	}
+
+	responsesModel := provider.Model{ID: "gpt-6.1-sol", Endpoint: "/responses"}
+	respA, _, err := messagesToResponses(reqWithHeader("5a7"), responsesModel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respB, _, err := messagesToResponses(reqWithHeader("137"), responsesModel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(respA) != string(respB) {
+		t.Fatalf("different billing header hashes changed translated responses payload:\nA: %s\nB: %s", respA, respB)
+	}
+	if strings.Contains(string(respA), "x-anthropic-billing-header") {
+		t.Fatalf("billing header leaked into responses request: %s", respA)
+	}
+	wantDev := parsed(t, `{"role":"developer","content":[{"type":"input_text","text":"You are a Claude agent.\n\nFollow instructions."}]}`)
+	if !reflect.DeepEqual(array(parsed(t, string(respA))["input"])[0], wantDev) {
+		t.Fatalf("unexpected responses developer message: %s", respA)
+	}
+
+	explicitResp, _, err := messagesToResponsesWithCache(reqWithHeader("5a7"), responsesModel, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(explicitResp), "x-anthropic-billing-header") {
+		t.Fatalf("billing header leaked into explicit-cache responses request: %s", explicitResp)
+	}
+	explicitParts := array(obj(array(parsed(t, string(explicitResp))["input"])[0])["content"])
+	if len(explicitParts) != 2 || text(obj(explicitParts[0])["text"]) != "You are a Claude agent." || obj(explicitParts[0])["prompt_cache_breakpoint"] == nil {
+		t.Fatalf("unexpected explicit-cache developer parts: %s", explicitResp)
+	}
+
+	for name, body := range map[string]string{
+		"array billing only":  `{"model":"m","system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.332.5a7;"}],"messages":[{"role":"user","content":"hi"}]}`,
+		"string billing only": `{"model":"m","system":"x-anthropic-billing-header: cc_version=2.1.332.5a7;","messages":[{"role":"user","content":"hi"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			outChat, _, _, err := messagesToChatRequest([]byte(body), chatModel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if msgs := array(parsed(t, string(outChat))["messages"]); len(msgs) != 1 || text(obj(msgs[0])["role"]) != "user" {
+				t.Fatalf("expected only user message in chat request, got: %s", outChat)
+			}
+			outResp, _, err := messagesToResponses([]byte(body), responsesModel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if input := array(parsed(t, string(outResp))["input"]); len(input) != 1 || text(obj(input[0])["role"]) != "user" {
+				t.Fatalf("expected only user message in responses request, got: %s", outResp)
+			}
+		})
+	}
+
+	multiline := `{"model":"m","system":[{"type":"text","text":"x-anthropic-billing-header: example\nKeep real instructions."}],"messages":[{"role":"user","content":"hi"}]}`
+	outMulti, _, _, err := messagesToChatRequest([]byte(multiline), chatModel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(outMulti), "Keep real instructions.") {
+		t.Fatalf("multiline system block was unexpectedly dropped: %s", outMulti)
+	}
+
+	var forwarded string
+	client := &rawClient{fn: func(_ context.Context, raw provider.RawRequest) (*http.Response, error) {
+		forwarded = string(raw.Body)
+		res := response(`{"type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{}}`)
+		res.Header.Set("Content-Type", "application/json")
+		return res, nil
+	}}
+	s := New("key")
+	s.Update(map[string]Target{"anthropic": {Client: client}}, map[string]Profile{"default": {ID: "default-id", Models: []Model{
+		{ProviderID: "anthropic", ID: "claude-sonnet", Model: provider.Model{ID: "claude-sonnet", Endpoint: "/v1/messages"}},
+	}}})
+	if err := s.Start(0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	nativeBody := `{"model":"claude-sonnet","system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.332.5a7;"},{"type":"text","text":"sys"}],"messages":[{"role":"user","content":"hi"}]}`
+	res := send(t, "POST", "http://"+s.Address()+"/default/v1/messages", nativeBody, map[string]string{"X-Api-Key": "key"})
+	defer res.Body.Close()
+	if res.StatusCode != 200 || !strings.Contains(forwarded, "x-anthropic-billing-header: cc_version=2.1.332.5a7;") {
+		t.Fatalf("native /v1/messages pass-through must keep billing header: status=%d body=%s", res.StatusCode, forwarded)
+	}
+}
+

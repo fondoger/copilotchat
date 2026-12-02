@@ -67,11 +67,11 @@ func isDesktopSubagentRequest(header http.Header, body []byte) bool {
 		}{Type: "text", Text: text})
 	}
 	for _, block := range blocks {
-		if block.Type != "text" || !strings.HasPrefix(block.Text, "x-anthropic-billing-header:") {
+		if block.Type != "text" || !strings.HasPrefix(block.Text, anthropicBillingHeaderPrefix) {
 			continue
 		}
 		line, _, _ := strings.Cut(block.Text, "\n")
-		line = strings.TrimPrefix(line, "x-anthropic-billing-header:")
+		line = strings.TrimPrefix(line, anthropicBillingHeaderPrefix)
 		var desktop, subagent bool
 		for field := range strings.SplitSeq(line, ";") {
 			key, value, _ := strings.Cut(strings.TrimSpace(field), "=")
