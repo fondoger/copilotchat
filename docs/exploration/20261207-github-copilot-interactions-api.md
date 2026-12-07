@@ -288,12 +288,32 @@ data: [DONE]
 | Turn 1 | `36,753` | 未出现（`0`） | `36,753` / `0` / `102` | `11,178,900,000` |
 | Turn 2 | `36,778` | `34,696`（94.3%） | `2,082` / `34,696` / `141` | `1,356,540,000` |
 
-另有两点实测现象：
-- **用量换算公式**：
-  - `uncached_input` = `total_input_tokens - total_cached_tokens`（与 `copilot_usage` 中 `token_type: "input"` 一致）；
-  - `billed_output` = `total_output_tokens + total_thought_tokens`（与 `copilot_usage` 中 `token_type: "output"` 一致）；
-  - `total_tokens` = `total_input_tokens + total_output_tokens + total_thought_tokens`。
-- **缓存触发范围**：仅共享 27,044 token `system_instruction`、每轮更换短 `input` 字符串的三次连续请求均未命中缓存（`cache_read: 0`）；长前缀置于 `input[]` 多轮历史中时立即命中。
+用量换算公式：
+- `uncached_input` = `total_input_tokens - total_cached_tokens`（与 `copilot_usage` 中 `token_type: "input"` 一致）；
+- `billed_output` = `total_output_tokens + total_thought_tokens`（与 `copilot_usage` 中 `token_type: "output"` 一致）；
+- `total_tokens` = `total_input_tokens + total_output_tokens + total_thought_tokens`。
+
+#### `system_instruction`、`tools` 与 `input[]` 缓存对照实测
+
+用独立随机前缀隔离各组缓存，对比指令放置位置与局部变更对命中的影响（每组首轮预热后间隔 2 秒发起对照请求）：
+
+| 对照场景 | `total_input_tokens` | `total_cached_tokens` | 命中率 | 未命中 |
+| --- | ---: | ---: | ---: | ---: |
+| ~22k `system_instruction` + ~22k `input[0]`，追加一轮 | `44,261` | `42,186` | `95.3%` | `2,075` |
+| 无 `system_instruction`，~22k `input[0]` + ~22k `input[1]`，追加一轮 | `44,256` | `42,181` | `95.3%` | `2,075` |
+| ~38.6k `system_instruction` + 短 `user_input`，单轮原样重放 | `38,602` | `36,553` | `94.7%` | `2,049` |
+| ~37k `system_instruction`，单轮更换短 `user_input`（同/新会话 ID） | `37,000` | `0` | `0.0%` | `37,000` |
+| ~37k `input[0]`，单轮更换 `input[1]`（同/新会话 ID） | `36,995` | `0` | `0.0%` | `36,995` |
+| ~38.6k `system_instruction` + 多轮历史，新会话 ID 仅改末轮 `user_input` | `38,618` | `36,569` | `94.7%` | `2,049` |
+| ~38.6k `input[0]` + 多轮历史，新会话 ID 仅改末轮 `user_input` | `38,613` | `36,564` | `94.7%` | `2,049` |
+| 保持 ~42k `tools` 与多轮历史，改 ~3k `system_instruction` | `44,974` | `0` | `0.0%` | `44,974` |
+| 保持 ~42k `tools`、`system_instruction` 与历史，改 ~3k `input[0]` | `44,973` | `0` | `0.0%` | `44,973` |
+| 保持 ~40k `system_instruction` 与多轮历史，改 ~1.5k `tools` | `42,540` | `0` | `0.0%` | `42,540` |
+
+实测规律：
+- `system_instruction` 完整参与隐式缓存，与 `input[0]` 的命中率和未命中 token 数一致（单次命中固定保留约 `2,049` token 的尾部块对齐未命中）。
+- `tools`、`system_instruction` 与首轮 `user_input` 三者保持不变时命中缓存，且跨 `X-Client-Session-Id` 生效；三者中任意一项变动都会使整段缓存归零。
+- 多轮对话中途出现的 `system`/`developer` 指令应留在 `input[]` 原位，避免改写 `system_instruction` 导致整段前缀失效；位于首轮之前的指令提入 `system_instruction` 与留在 `input[0]` 缓存效果一致。
 
 ---
 
