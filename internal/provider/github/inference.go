@@ -30,6 +30,7 @@ func (c *Client) PrepareInference(ctx context.Context, request provider.Request,
 	if request.ConversationID != "" {
 		req.Header.Set("X-Interaction-Id", request.ConversationID)
 		req.Header.Set("X-Session-Id", request.ConversationID)
+		req.Header.Set("X-Client-Session-Id", request.ConversationID)
 		req.Header.Set("x-session-affinity", request.ConversationID)
 	}
 	initiator := "user"

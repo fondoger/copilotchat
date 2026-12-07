@@ -15,11 +15,11 @@ type RawClient interface {
 }
 
 type RawRequest struct {
-	Endpoint, ConversationID string
-	RawQuery                 string
-	Body                     []byte
-	Header                   http.Header
-	AgentInitiated, Vision   bool
+	Endpoint, ConversationID       string
+	RawQuery                       string
+	Body                           []byte
+	Header                         http.Header
+	AgentInitiated, Vision, Stream bool
 }
 
 func InferencePath(path string) bool {

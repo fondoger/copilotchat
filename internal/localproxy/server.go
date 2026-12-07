@@ -329,6 +329,7 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	var envelope struct {
 		Model    string          `json:"model"`
+		Stream   bool            `json:"stream"`
 		Input    json.RawMessage `json:"input"`
 		Messages []struct {
 			Role    string          `json:"role"`
@@ -393,7 +394,7 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 	if desktop && !countTokens {
 		body = normalizeDesktopEffort(body, model.Model)
 	}
-	stream := false
+	stream := envelope.Stream
 	if converted && !countTokens {
 		if convertedToInteractions {
 			body, stream, interactionsTrampoline, err = messagesToInteractionsRequest(body, model.Model)
@@ -507,7 +508,7 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 	} else if beta := r.URL.Query().Get("beta"); beta == "true" {
 		query.Set("beta", beta)
 	}
-	response, err := target.Client.Forward(ctx, provider.RawRequest{Endpoint: endpoint, RawQuery: query.Encode(), Body: body, Header: header, ConversationID: conversationID(profileID+":"+model.ProviderID, r.Header), AgentInitiated: agent, Vision: vision})
+	response, err := target.Client.Forward(ctx, provider.RawRequest{Endpoint: endpoint, RawQuery: query.Encode(), Body: body, Header: header, ConversationID: conversationID(profileID+":"+model.ProviderID, r.Header), AgentInitiated: agent, Vision: vision, Stream: stream})
 	if err != nil {
 		status, kind := http.StatusBadGateway, "transport"
 		message := "Upstream request failed. Check the selected provider's sign-in and connection in Copilot Chat."

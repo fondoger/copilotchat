@@ -131,7 +131,7 @@ func TestNativeInteractionsStreamAndReplay(t *testing.T) {
 		t.Fatalf("turn 2 function_result missing name/call_id: %+v", resultStep)
 	}
 
-	// Forward sets Accept: application/json for non-streaming /interactions.
+	// Forward sets Accept based on RawRequest.Stream without re-parsing the body.
 	res, err := client.Forward(context.Background(), provider.RawRequest{
 		Endpoint: "/interactions",
 		Body:     []byte(`{"model":"gemini-4-neon","stream":false,"store":false,"input":"hi"}`),
@@ -142,6 +142,18 @@ func TestNativeInteractionsStreamAndReplay(t *testing.T) {
 	_ = res.Body.Close()
 	if accepts[len(accepts)-1] != "application/json" {
 		t.Fatalf("expected Accept: application/json for non-streaming /interactions, got %q", accepts[len(accepts)-1])
+	}
+	res, err = client.Forward(context.Background(), provider.RawRequest{
+		Endpoint: "/interactions",
+		Stream:   true,
+		Body:     []byte(`{"model":"gemini-4-neon","stream":true,"store":false,"input":"hi"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if accepts[len(accepts)-1] != "text/event-stream" {
+		t.Fatalf("expected Accept: text/event-stream for streaming /interactions, got %q", accepts[len(accepts)-1])
 	}
 }
 
