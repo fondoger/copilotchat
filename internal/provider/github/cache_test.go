@@ -18,7 +18,7 @@ func TestCacheRoutingAndUsageAcrossFollowups(t *testing.T) {
 			client.models["model"] = Model{ID: "model", Endpoint: endpoint}
 			var requests []map[string]any
 			client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				for _, header := range []string{"X-Interaction-Id", "X-Session-Id", "x-session-affinity"} {
+				for _, header := range []string{"X-Interaction-Id", "X-Session-Id", "X-Client-Session-Id", "x-session-affinity"} {
 					if r.Header.Get(header) != "persistent-conversation" {
 						t.Errorf("missing stable %s: %q", header, r.Header.Get(header))
 					}

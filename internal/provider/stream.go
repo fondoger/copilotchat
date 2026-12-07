@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -79,7 +80,9 @@ func (c *Engine) StreamWithEvents(ctx context.Context, request Request, onEvent 
 	} else {
 		err = sse.Read(resp.Body, 16<<20, func(event, data string) error {
 			if data == "[DONE]" {
-				parser.done = true
+				if model.Endpoint != "/interactions" {
+					parser.done = true
+				}
 				return errStreamDone
 			}
 			switch model.Endpoint {
@@ -87,6 +90,8 @@ func (c *Engine) StreamWithEvents(ctx context.Context, request Request, onEvent 
 				return parser.responses(event, []byte(data))
 			case "/v1/messages":
 				return parser.anthropic(event, []byte(data))
+			case "/interactions":
+				return parser.interactions(event, []byte(data))
 			default:
 				return parser.chat([]byte(data))
 			}
@@ -476,6 +481,221 @@ func (p *streamParser) anthropic(event string, data []byte) error {
 	return nil
 }
 
+func decodeJSONMap(data []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil || m == nil {
+		if err == nil {
+			err = errors.New("expected JSON object")
+		}
+		return nil, err
+	}
+	return m, nil
+}
+
+func (p *streamParser) interactions(event string, data []byte) error {
+	var chunk struct {
+		EventType string          `json:"event_type"`
+		Index     int             `json:"index"`
+		Step      json.RawMessage `json:"step"`
+		Delta     struct {
+			Type      string `json:"type"`
+			Text      string `json:"text"`
+			Signature string `json:"signature"`
+			Arguments string `json:"arguments"`
+			Content   struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"delta"`
+		Interaction struct {
+			Status string     `json:"status"`
+			Usage  *wireUsage `json:"usage"`
+			Errors []struct {
+				Message string `json:"message"`
+			} `json:"errors"`
+		} `json:"interaction"`
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(data, &chunk); err != nil {
+		return fmt.Errorf("invalid Copilot Interactions event: %w", err)
+	}
+	if chunk.EventType == "" {
+		chunk.EventType = event
+	}
+	p.protocol = "/interactions"
+	switch chunk.EventType {
+	case "step.start":
+		rawStep, err := decodeJSONMap(chunk.Step)
+		if err != nil {
+			return errors.New("Copilot returned an empty Interactions step")
+		}
+		if p.blocks == nil {
+			p.blocks = make(map[int]map[string]any)
+		}
+		kind, _ := rawStep["type"].(string)
+		switch kind {
+		case "thought":
+			step := map[string]any{"type": "thought"}
+			if sig, _ := rawStep["signature"].(string); sig != "" {
+				step["signature"] = sig
+			}
+			if summary, ok := rawStep["summary"].([]any); ok && len(summary) > 0 {
+				step["summary"] = summary
+				for _, entry := range summary {
+					if m, ok := entry.(map[string]any); ok {
+						if t, _ := m["text"].(string); t != "" {
+							p.reasoning(t)
+						}
+					}
+				}
+			}
+			p.blocks[chunk.Index] = step
+		case "model_output":
+			content := []any{}
+			if initContent, ok := rawStep["content"].([]any); ok && len(initContent) > 0 {
+				content = initContent
+				for _, entry := range initContent {
+					if m, ok := entry.(map[string]any); ok && m["type"] == "text" {
+						if t, _ := m["text"].(string); t != "" {
+							p.text(t)
+						}
+					}
+				}
+			}
+			p.blocks[chunk.Index] = map[string]any{"type": "model_output", "content": content}
+		case "function_call":
+			id, _ := rawStep["id"].(string)
+			name, _ := rawStep["name"].(string)
+			call := p.call(chunk.Index)
+			call.ID, call.Name = id, name
+			args, _ := rawStep["arguments"].(map[string]any)
+			if args == nil {
+				args = map[string]any{}
+			} else if len(args) > 0 {
+				encoded, _ := json.Marshal(args)
+				call.Arguments = string(encoded)
+			}
+			p.blocks[chunk.Index] = map[string]any{"type": "function_call", "id": id, "name": name, "arguments": args}
+		}
+	case "step.delta":
+		block := p.blocks[chunk.Index]
+		if block == nil {
+			return nil
+		}
+		switch chunk.Delta.Type {
+		case "text":
+			if block["type"] == "model_output" && chunk.Delta.Text != "" {
+				p.text(chunk.Delta.Text)
+				content, _ := block["content"].([]any)
+				if n := len(content); n > 0 {
+					if last, ok := content[n-1].(map[string]any); ok && last["type"] == "text" {
+						prior, _ := last["text"].(string)
+						last["text"] = prior + chunk.Delta.Text
+						return nil
+					}
+				}
+				block["content"] = append(content, map[string]any{"type": "text", "text": chunk.Delta.Text})
+			}
+		case "thought_summary":
+			if block["type"] == "thought" && chunk.Delta.Content.Type == "text" && chunk.Delta.Content.Text != "" {
+				p.reasoning(chunk.Delta.Content.Text)
+				summary, _ := block["summary"].([]any)
+				if n := len(summary); n > 0 {
+					if last, ok := summary[n-1].(map[string]any); ok && last["type"] == "text" {
+						prior, _ := last["text"].(string)
+						last["text"] = prior + chunk.Delta.Content.Text
+						return nil
+					}
+				}
+				block["summary"] = append(summary, map[string]any{"type": "text", "text": chunk.Delta.Content.Text})
+			}
+		case "thought_signature":
+			if block["type"] == "thought" && chunk.Delta.Signature != "" {
+				p.appendBlockString(chunk.Index, "signature", chunk.Delta.Signature)
+			}
+		case "arguments_delta":
+			if block["type"] == "function_call" && chunk.Delta.Arguments != "" {
+				if p.blockJSON == nil {
+					p.blockJSON = make(map[int]string)
+				}
+				p.blockJSON[chunk.Index] += chunk.Delta.Arguments
+				p.call(chunk.Index).Arguments = p.blockJSON[chunk.Index]
+			}
+		}
+	case "step.stop":
+		return p.closeInteractionsStep(chunk.Index)
+	case "interaction.completed":
+		p.usage(chunk.Interaction.Usage, "/interactions")
+		p.completion.StopReason = chunk.Interaction.Status
+		switch chunk.Interaction.Status {
+		case "completed", "requires_action":
+			p.done = true
+			return errStreamDone
+		case "incomplete":
+			return errors.New("Copilot reached the model's output limit; the response is incomplete")
+		default:
+			if len(chunk.Interaction.Errors) > 0 && chunk.Interaction.Errors[0].Message != "" {
+				return fmt.Errorf("Copilot: %s", chunk.Interaction.Errors[0].Message)
+			}
+			return fmt.Errorf("Copilot interaction ended with status %s", chunk.Interaction.Status)
+		}
+	case "error":
+		if err := streamError(chunk.Error); err != nil {
+			return err
+		}
+		return errors.New("Copilot reported a streaming error")
+	}
+	return nil
+}
+
+func (p *streamParser) closeInteractionsStep(index int) error {
+	block := p.blocks[index]
+	if block == nil {
+		return nil
+	}
+	if p.closedBlocks == nil {
+		p.closedBlocks = make(map[int]bool)
+	}
+	if p.closedBlocks[index] {
+		return nil
+	}
+	switch block["type"] {
+	case "function_call":
+		if partial, ok := p.blockJSON[index]; ok {
+			var args map[string]any
+			if strings.TrimSpace(partial) == "" {
+				args = map[string]any{}
+			} else {
+				var err error
+				args, err = decodeJSONMap([]byte(partial))
+				if err != nil {
+					p.replayInvalid = true
+					return errors.New("Copilot returned invalid tool input JSON")
+				}
+			}
+			block["arguments"] = args
+		}
+		id, _ := block["id"].(string)
+		name, _ := block["name"].(string)
+		args, ok := block["arguments"].(map[string]any)
+		if !ok || id == "" || name == "" {
+			p.replayInvalid = true
+			return errors.New("Copilot returned an incomplete tool call")
+		}
+		encoded, _ := json.Marshal(args)
+		call := p.call(index)
+		call.ID, call.Name, call.Arguments = id, name, string(encoded)
+	case "thought":
+		if encoded, err := json.Marshal(block); err == nil {
+			p.completion.ProviderData = append(p.completion.ProviderData, encoded)
+		}
+	}
+	p.closedBlocks[index] = true
+	return nil
+}
+
 // Some proxies return a normal completion despite stream:true.
 func (p *streamParser) single(endpoint string, data []byte) error {
 	var result struct {
@@ -497,8 +717,12 @@ func (p *streamParser) single(endpoint string, data []byte) error {
 		} `json:"choices"`
 		Output            []json.RawMessage `json:"output"`
 		Content           []json.RawMessage `json:"content"`
+		Steps             []json.RawMessage `json:"steps"`
 		StopReason        string            `json:"stop_reason"`
 		Status            string            `json:"status"`
+		Errors            []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
 		IncompleteDetails struct {
 			Reason string `json:"reason"`
 		} `json:"incomplete_details"`
@@ -512,6 +736,68 @@ func (p *streamParser) single(endpoint string, data []byte) error {
 	p.protocol = endpoint
 	p.usage(result.Usage, endpoint)
 	p.completion.StopReason = result.StopReason
+	if endpoint == "/interactions" {
+		p.completion.StopReason = result.Status
+		if result.Status == "incomplete" {
+			return errors.New("Copilot reached the model's output limit; the response is incomplete")
+		}
+		if result.Status != "" && result.Status != "completed" && result.Status != "requires_action" {
+			if len(result.Errors) > 0 && result.Errors[0].Message != "" {
+				return fmt.Errorf("Copilot: %s", result.Errors[0].Message)
+			}
+			return fmt.Errorf("Copilot interaction ended with status %s", result.Status)
+		}
+		if len(result.Steps) == 0 {
+			return errors.New("Copilot returned an empty completion")
+		}
+		if p.blocks == nil {
+			p.blocks = make(map[int]map[string]any)
+		}
+		for index, raw := range result.Steps {
+			step, err := decodeJSONMap(raw)
+			if err != nil {
+				return errors.New("invalid Copilot Interactions step")
+			}
+			p.blocks[index] = step
+			switch step["type"] {
+			case "thought":
+				if summary, ok := step["summary"].([]any); ok {
+					for _, entry := range summary {
+						if m, ok := entry.(map[string]any); ok {
+							if t, _ := m["text"].(string); t != "" {
+								p.reasoning(t)
+							}
+						}
+					}
+				}
+			case "model_output":
+				if content, ok := step["content"].([]any); ok {
+					for _, entry := range content {
+						if m, ok := entry.(map[string]any); ok && m["type"] == "text" {
+							if t, _ := m["text"].(string); t != "" {
+								p.text(t)
+							}
+						}
+					}
+				}
+			case "function_call":
+				id, _ := step["id"].(string)
+				name, _ := step["name"].(string)
+				args, _ := step["arguments"].(map[string]any)
+				if args == nil {
+					args = map[string]any{}
+				}
+				step["arguments"] = args
+				encoded, _ := json.Marshal(args)
+				*p.call(index) = ToolCall{ID: id, Name: name, Arguments: string(encoded)}
+			}
+			if err := p.closeInteractionsStep(index); err != nil {
+				return err
+			}
+		}
+		p.done = true
+		return nil
+	}
 	if result.Status == "failed" || result.Status == "incomplete" || result.StopReason == "max_tokens" {
 		return fmt.Errorf("Copilot response is incomplete: %s %s %s", result.Status, result.StopReason, result.IncompleteDetails.Reason)
 	}

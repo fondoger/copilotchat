@@ -24,12 +24,12 @@ func TestClaudeDesktopConfiguration(t *testing.T) {
 	if got["toolSearchEnabled"] != true {
 		t.Fatal("Desktop tool search must be enabled", config)
 	}
-	for _, endpoint := range []string{"/v1/messages", "/responses", "/chat/completions"} {
+	for _, endpoint := range []string{"/v1/messages", "/responses", "/interactions"} {
 		if !Compatible(provider.Model{Endpoint: endpoint}, ClaudeDesktop) {
 			t.Fatal("Desktop cannot use Messages bridge", endpoint)
 		}
 	}
-	if Compatible(provider.Model{Endpoint: "/embeddings"}, ClaudeDesktop) {
+	if Compatible(provider.Model{Endpoint: "/chat/completions"}, ClaudeDesktop) {
 		t.Fatal("unimplemented translation exposed")
 	}
 }

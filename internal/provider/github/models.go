@@ -70,7 +70,7 @@ func (c *Client) LookupModel(ctx context.Context, id string) (provider.Model, er
 }
 
 func modelEndpoint(id string, advertised []string) string {
-	for _, preferred := range []string{"/v1/messages", "/responses", "/chat/completions"} {
+	for _, preferred := range []string{"/v1/messages", "/responses", "/interactions", "/chat/completions"} {
 		for _, endpoint := range advertised {
 			if endpoint == preferred {
 				return preferred

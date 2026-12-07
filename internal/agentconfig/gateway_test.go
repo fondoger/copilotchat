@@ -14,8 +14,8 @@ func TestClaudeModelPickerAndCapabilities(t *testing.T) {
 		{ID: "plugin:example/claude-sonnet-4.6", ProviderName: "Example Models", Model: provider.Model{ID: "claude-sonnet-4.6", Name: "Claude Sonnet 4.6", Endpoint: "/v1/messages", ContextWindow: 200000}},
 		{ID: "github-copilot/gpt-6.1-sol", ProviderName: "GitHub Copilot", Model: provider.Model{ID: "gpt-6.1-sol", Name: "GPT 6.1 Sol", Endpoint: "/responses", ThinkingEfforts: []string{"high", "none", "xhigh", "low"}, ContextWindow: 400000}},
 		{ID: "github-copilot/plain", Model: provider.Model{ID: "plain", Endpoint: "/responses"}},
-		{ID: "github-copilot/gemini-4-neon", Model: provider.Model{ID: "gemini-4-neon", Endpoint: "/chat/completions"}},
-		{ID: "github-copilot/embed-only", Model: provider.Model{ID: "embed-only", Endpoint: "/embeddings"}},
+		{ID: "github-copilot/gemini-4-neon", Model: provider.Model{ID: "gemini-4-neon", Endpoint: "/interactions"}},
+		{ID: "github-copilot/chat-only", Model: provider.Model{ID: "chat-only", Endpoint: "/chat/completions"}},
 	}}
 	config, err := Generate(o)
 	if err != nil {

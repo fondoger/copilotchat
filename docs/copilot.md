@@ -37,11 +37,12 @@ Advertised endpoints take precedence in this order:
 | --- | --- | --- |
 | `/v1/messages` | Anthropic `messages`, top-level `system`, `max_tokens`, `tools[].input_schema` | `content_block_delta.delta.text` |
 | `/responses` | OpenAI Responses `input`, `store: false`, `include: ["reasoning.encrypted_content"]`, function tools | `response.output_text.delta` |
+| `/interactions` | Stateless Interactions `input[]` steps, `store: false`, `system_instruction`, flat `tools[]` | `step.delta` (`delta.type == "text"`) |
 | `/chat/completions` | OpenAI-compatible `messages` and `tools[].function` | `choices[0].delta.content` |
 
 If endpoint metadata is absent, GPT generation 5 and later (except `gpt-5-mini`), Grok, and MAI Code use Responses; other models use Chat Completions. This fallback matches the inspected OpenCode source.
 
-Every inference request includes `Content-Type: application/json`, `Accept: text/event-stream`, `Authorization: Bearer <token>`, an application User-Agent, `Openai-Intent: conversation-edits`, `X-GitHub-Api-Version: 2026-08-01`, and `X-Interaction-Type: conversation-agent`. `ConversationID` supplies `X-Interaction-Id`, `X-Session-Id`, and `x-session-affinity`; callers retain the same ID for follow-ups and tool continuations. `x-initiator` is `user` for a user turn and `agent` for a tool continuation. Background requests, including native chat title generation, set `Request.Background` and use `conversation-background` with `x-initiator: agent`. Image input adds `Copilot-Vision-Request: true`. Anthropic requests also include `anthropic-version: 2023-06-01` and `anthropic-beta: interleaved-thinking-2025-05-14`.
+Every inference request includes `Content-Type: application/json`, `Accept: text/event-stream`, `Authorization: Bearer <token>`, an application User-Agent, `Openai-Intent: conversation-edits`, `X-GitHub-Api-Version: 2026-08-01`, and `X-Interaction-Type: conversation-agent`. `ConversationID` supplies `X-Interaction-Id`, `X-Session-Id`, `X-Client-Session-Id`, and `x-session-affinity`; callers retain the same ID for follow-ups and tool continuations. `x-initiator` is `user` for a user turn and `agent` for a tool continuation. Background requests, including native chat title generation, set `Request.Background` and use `conversation-background` with `x-initiator: agent`. Image input adds `Copilot-Vision-Request: true`. Anthropic requests also include `anthropic-version: 2023-06-01` and `anthropic-beta: interleaved-thinking-2025-05-14`.
 
 Image attachments are supplied as base64 bytes and serialized in each endpoint's image format. UTF-8 text attachments are appended to the message with their filenames. PDF attachments are accepted only when model metadata advertises PDF support and the endpoint supports them. Unsupported binary files produce a useful error rather than being silently dropped.
 
@@ -66,6 +67,7 @@ A short prompt, first cache write, expired/evicted cache, changed model/tools/sy
 | Route | `Request.ReasoningEffort` | `Request.ThinkingBudgetTokens` |
 | --- | --- | --- |
 | Responses | `reasoning: {effort, summary: "auto"}` | Unsupported |
+| Interactions | `generation_config: {thinking_level, thinking_summaries: "auto"}` | Unsupported |
 | Chat Completions | `reasoning_effort: effort` | `thinking_budget: tokens` |
 | Anthropic Messages, adaptive | `thinking: {type: "adaptive", display: "summarized"}`, `output_config: {effort}` | Unsupported |
 | Anthropic Messages, budget | Unsupported | `thinking: {type: "enabled", budget_tokens: tokens}` |
@@ -107,6 +109,7 @@ SSE parsing handles comments, CRLF, multiline data, UTF-8, large chunks, and fin
 | --- | --- | --- | --- |
 | Chat Completions | `prompt_tokens` | `completion_tokens` | `prompt_tokens_details.cached_tokens` |
 | Responses | `input_tokens` | `output_tokens` | `input_tokens_details.cached_tokens` |
+| Interactions | `total_input_tokens` | `total_output_tokens + total_thought_tokens` | `total_cached_tokens` |
 | Anthropic Messages | `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` | `output_tokens` | `cache_read_input_tokens` |
 
 Anthropic input counts arrive in `message_start`; later usage events contain cumulative output counts, which replace rather than add to previous values. Cache creation counts are included in total input but are not cache hits. Usage already received survives incomplete or failed streams. Chat counts depend on what the Copilot service returns; a missing usage event remains unavailable.

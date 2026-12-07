@@ -329,6 +329,7 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	var envelope struct {
 		Model    string          `json:"model"`
+		Stream   bool            `json:"stream"`
 		Input    json.RawMessage `json:"input"`
 		Messages []struct {
 			Role    string          `json:"role"`
@@ -382,26 +383,26 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 		body, _ = json.Marshal(fields)
 	}
 	converted := protocol == "/v1/messages" && !supports(model.Model, "/v1/messages")
-	convertedToChat := converted && !supports(model.Model, "/responses")
+	convertedToInteractions := converted && !supports(model.Model, "/responses")
 	reverse := endpoint == "/responses" && !supports(model.Model, "/responses")
-	reverseToChat := reverse && !supports(model.Model, "/v1/messages")
+	reverseToInteractions := reverse && !supports(model.Model, "/v1/messages")
 	var bridge *responsesBridge
 	var toolSearch *toolSearchContext
 	var messagesSearch *messagesSearchContext
-	var chatTrampoline *chatToolTrampoline
+	var interactionsTrampoline *deferredToolTrampoline
 	countTokens := endpoint == "/v1/messages/count_tokens"
 	if desktop && !countTokens {
 		body = normalizeDesktopEffort(body, model.Model)
 	}
-	stream := false
+	stream := envelope.Stream
 	if converted && !countTokens {
-		if convertedToChat {
-			body, stream, chatTrampoline, err = messagesToChatRequest(body, model.Model)
+		if convertedToInteractions {
+			body, stream, interactionsTrampoline, err = messagesToInteractionsRequest(body, model.Model)
 			if err != nil {
 				apiError(w, 400, err.Error())
 				return
 			}
-			endpoint = "/chat/completions"
+			endpoint = "/interactions"
 		} else {
 			body, stream, messagesSearch, err = convertMessagesRequest(body, model.Model, route.classifier || classifierRequest)
 			if err != nil {
@@ -412,13 +413,13 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if reverse {
-		if reverseToChat {
-			body, stream, bridge, err = responsesToChatRequest(body, model.Model)
+		if reverseToInteractions {
+			body, stream, bridge, err = responsesToInteractionsRequest(body, model.Model)
 			if err != nil {
 				apiError(w, 400, err.Error())
 				return
 			}
-			endpoint = "/chat/completions"
+			endpoint = "/interactions"
 		} else {
 			body, stream, bridge, err = responsesToMessages(body, model.Model)
 			if err != nil {
@@ -507,7 +508,7 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 	} else if beta := r.URL.Query().Get("beta"); beta == "true" {
 		query.Set("beta", beta)
 	}
-	response, err := target.Client.Forward(ctx, provider.RawRequest{Endpoint: endpoint, RawQuery: query.Encode(), Body: body, Header: header, ConversationID: conversationID(profileID+":"+model.ProviderID, r.Header), AgentInitiated: agent, Vision: vision})
+	response, err := target.Client.Forward(ctx, provider.RawRequest{Endpoint: endpoint, RawQuery: query.Encode(), Body: body, Header: header, ConversationID: conversationID(profileID+":"+model.ProviderID, r.Header), AgentInitiated: agent, Vision: vision, Stream: stream})
 	if err != nil {
 		status, kind := http.StatusBadGateway, "transport"
 		message := "Upstream request failed. Check the selected provider's sign-in and connection in Copilot Chat."
@@ -535,16 +536,16 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if converted {
-		if convertedToChat {
-			writeChatMessagesResponse(w, response, envelope.Model, model.Model.ID, stream, chatTrampoline)
+		if convertedToInteractions {
+			writeInteractionsMessagesResponse(w, response, envelope.Model, model.Model.ID, stream, interactionsTrampoline)
 			return
 		}
 		writeMessagesResponse(w, response, envelope.Model, stream, messagesSearch)
 		return
 	}
 	if reverse {
-		if reverseToChat {
-			writeChatResponsesResponse(w, response, envelope.Model, model.Model.ID, stream, bridge)
+		if reverseToInteractions {
+			writeInteractionsResponsesResponse(w, response, envelope.Model, model.Model.ID, stream, bridge)
 			return
 		}
 		writeResponsesResponse(w, response, envelope.Model, stream, bridge)

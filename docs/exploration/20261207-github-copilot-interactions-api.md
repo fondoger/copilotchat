@@ -153,6 +153,22 @@
 | `temperature` / `top_p` / `stop_sequences` | `1` / `0.9` / `["STOP"]` | 均正常生效，命中 `stop_sequences` 时截断输出 |
 | `tool_choice`（字符串） | `auto` / `any` / `none` / `validated` | 全部支持；`any` 强制工具调用（`status: "requires_action"`）；`none` 不将工具定义计入输入 token（88 → 40） |
 | `tool_choice`（对象） | `{"allowed_tools":{"mode":"any"\|"validated","tools":["beta"]}}` | 正常生效，精确限定允许调用的工具子集 |
+| `parallel_tool_calls` / `disable_parallel_tool_use` | `false` / `true`（顶层或 `generation_config`） | 均返回 HTTP 400 `Unknown parameter` |
+
+Google 原生 Interactions API（`googleapis/python-genai`、`googleapis/js-genai` 的 `CreateModelInteractionParams`、`GenerationConfig`、`ToolChoiceConfig`）同样没有限制单轮并行工具调用的参数（`googleapis/python-genai#1831` 仍为 Open）。桥接层对客户端传入的 `disable_parallel_tool_use` 与 `parallel_tool_calls: false` 做忽略处理，保留请求可用性。
+
+### 2.5 Tool Retrieval（`tool_search` / `defer_loading`）实测
+
+Google Gemini Interactions API（`v1beta` Preview）提供服务端（`{"type":"tool_search"}` + `defer_loading: true`）与客户端（`{"type":"tool_search","execution":"client",...}`）两种 Tool Retrieval 模式，但 GitHub Copilot `/interactions` 网关目前拦截了相关类型：
+
+| 实测请求 | HTTP | 响应错误 |
+| --- | --- | --- |
+| `tools: [{"type":"tool_search"}, {"type":"function",...,"defer_loading":true}]` | 400 | Copilot 网关拦截：`Invalid stateless Interactions request: processing Interactions tool 0: unsupported tool type "tool_search"` |
+| `tools: [{"type":"tool_search","execution":"client","name":"ToolSearch",...}]` | 400 | Copilot 网关拦截：`Invalid stateless Interactions request: processing Interactions tool 0: unsupported tool type "tool_search"` |
+| `tools: [{"type":"function",...,"defer_loading":true}]`（不含 `tool_search`） | 400 | 透传至 Google 后端，返回：`tool_search tool must be specified when using defer_loading.` |
+| `function_result.result: [{"type":"function","name":"get_weather",...}]` | 400 | Copilot 网关拦截：`Invalid stateless Interactions request: unsupported content type "function"` |
+
+GitHub Copilot `/interactions` 网关开放 `tool_search` 工具类型与 `function` 结果块前，延迟加载工具仍需在本地网关通过固定分发工具实现。
 
 ---
 

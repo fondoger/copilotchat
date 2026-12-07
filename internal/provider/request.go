@@ -24,6 +24,8 @@ func RequestBody(request Request, model Model) (map[string]any, bool, error) {
 	}
 	var messages []any
 	var systems []any
+	var systemTexts []string
+	callNames := make(map[string]string)
 	vision := false
 	for _, message := range request.Messages {
 		if message.Role != "system" && message.Role != "user" && message.Role != "assistant" && message.Role != "tool" {
@@ -40,6 +42,92 @@ func RequestBody(request Request, model Model) (map[string]any, bool, error) {
 			vision = vision || strings.HasPrefix(file.MIME, "image/")
 		}
 		switch model.Endpoint {
+		case "/interactions":
+			if message.Role == "system" {
+				if text != "" {
+					systemTexts = append(systemTexts, text)
+				}
+				continue
+			}
+			if message.Role == "assistant" {
+				if message.Replay != nil && message.Replay.Protocol == model.Endpoint {
+					parts, err := replayParts(message.Replay, model.Endpoint)
+					if err != nil {
+						return nil, false, err
+					}
+					for _, raw := range parts {
+						if step, ok := raw.(map[string]any); ok && step["type"] == "function_call" {
+							id, _ := step["id"].(string)
+							name, _ := step["name"].(string)
+							if id != "" && name != "" {
+								callNames[id] = name
+							}
+						}
+					}
+					messages = append(messages, parts...)
+					continue
+				}
+				signed := false
+				for _, raw := range message.ProviderData {
+					var step map[string]any
+					if json.Unmarshal(raw, &step) == nil && step["type"] == "thought" {
+						if sig, _ := step["signature"].(string); sig != "" {
+							signed = true
+						}
+						messages = append(messages, step)
+					}
+				}
+				if text != "" {
+					messages = append(messages, map[string]any{
+						"type":    "model_output",
+						"content": []any{map[string]any{"type": "text", "text": text}},
+					})
+				}
+				for _, call := range message.ToolCalls {
+					args, err := decodeJSONMap([]byte(call.Arguments))
+					if err != nil {
+						return nil, false, fmt.Errorf("invalid arguments for tool %s", call.Name)
+					}
+					if !signed {
+						messages = append(messages, map[string]any{"type": "thought", "signature": "skip_thought_signature_validator"})
+						signed = true
+					}
+					callNames[call.ID] = call.Name
+					messages = append(messages, map[string]any{
+						"type":      "function_call",
+						"id":        call.ID,
+						"name":      call.Name,
+						"arguments": args,
+					})
+				}
+				continue
+			}
+			if message.Role == "tool" {
+				step := map[string]any{
+					"type":    "function_result",
+					"call_id": message.ToolCallID,
+					"result":  text,
+				}
+				if name := callNames[message.ToolCallID]; name != "" {
+					step["name"] = name
+				}
+				messages = append(messages, step)
+				continue
+			}
+			parts := make([]any, 0, 1+len(files))
+			if text != "" {
+				parts = append(parts, map[string]any{"type": "text", "text": text})
+			}
+			for _, file := range files {
+				kind := "image"
+				if file.MIME == "application/pdf" {
+					kind = "document"
+				}
+				parts = append(parts, map[string]any{"type": kind, "mime_type": file.MIME, "data": file.Data})
+			}
+			if len(parts) > 0 {
+				messages = append(messages, map[string]any{"type": "user_input", "content": parts})
+			}
 		case "/responses":
 			if message.Role == "assistant" && message.Replay != nil && message.Replay.Protocol == model.Endpoint {
 				parts, err := replayParts(message.Replay, model.Endpoint)
@@ -175,6 +263,12 @@ func RequestBody(request Request, model Model) (map[string]any, bool, error) {
 		body["input"] = messages
 		body["store"] = false
 		body["include"] = []string{"reasoning.encrypted_content"}
+	} else if model.Endpoint == "/interactions" {
+		body["input"] = messages
+		body["store"] = false
+		if len(systemTexts) > 0 {
+			body["system_instruction"] = strings.Join(systemTexts, "\n\n")
+		}
 	} else {
 		body["messages"] = messages
 	}
@@ -208,6 +302,8 @@ func RequestBody(request Request, model Model) (map[string]any, bool, error) {
 			switch model.Endpoint {
 			case "/responses":
 				tools = append(tools, map[string]any{"type": "function", "name": tool.Name, "description": tool.Description, "parameters": schema, "strict": false})
+			case "/interactions":
+				tools = append(tools, map[string]any{"type": "function", "name": tool.Name, "description": tool.Description, "parameters": schema})
 			case "/v1/messages":
 				tools = append(tools, map[string]any{"name": tool.Name, "description": tool.Description, "input_schema": schema})
 			default:
@@ -254,6 +350,8 @@ func applyThinking(body map[string]any, request Request, model Model) error {
 		switch model.Endpoint {
 		case "/responses":
 			body["reasoning"] = map[string]any{"effort": effort, "summary": "auto"}
+		case "/interactions":
+			body["generation_config"] = map[string]any{"thinking_level": effort, "thinking_summaries": "auto"}
 		case "/v1/messages":
 			if !model.AdaptiveThinking {
 				return fmt.Errorf("%s does not advertise adaptive thinking", model.Name)
@@ -263,6 +361,8 @@ func applyThinking(body map[string]any, request Request, model Model) error {
 		default:
 			body["reasoning_effort"] = effort
 		}
+	} else if model.Endpoint == "/interactions" && (model.Reasoning || len(model.ThinkingEfforts) > 0) {
+		body["generation_config"] = map[string]any{"thinking_summaries": "auto"}
 	}
 	if budget := request.ThinkingBudgetTokens; budget != 0 {
 		minimum := max(1, model.MinThinkingBudget)

@@ -30,7 +30,7 @@ type toolIdentity struct {
 type toolSearchContext struct {
 	aliases        map[string]toolIdentity
 	names          map[toolIdentity]string
-	trampoline     *chatToolTrampoline
+	trampoline     *deferredToolTrampoline
 	deferredCustom map[string]bool
 }
 
@@ -324,7 +324,7 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 					return nil
 				}
 				if !directNames[alias] {
-					if _, isCustom, err := responsesToolToChatFunction(d.tool, alias, options.model); err != nil {
+					if _, isCustom, err := responsesToolToInteractionsFunction(d.tool, alias, options.model); err != nil {
 						return err
 					} else if isCustom {
 						deferredCustom[alias] = true
@@ -368,13 +368,13 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 			}
 		}
 	}
-	var trampoline *chatToolTrampoline
+	var trampoline *deferredToolTrampoline
 	if useTrampoline {
-		trampoline = newChatToolTrampoline(directNames)
+		trampoline = newDeferredToolTrampoline(directNames)
 		for name := range deferredLoaded {
 			trampoline.deferred[name] = true
 		}
-		tools = append(tools, trampoline.responsesToolDefinition())
+		tools = append(tools, trampoline.toolDefinition())
 		c.trampoline = trampoline
 		c.deferredCustom = deferredCustom
 	}
@@ -412,7 +412,7 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 							sections = append(sections, fmt.Sprintf("Historical tool search result %q (not currently available).", alias))
 							continue
 						}
-						fn, _, err := responsesToolToChatFunction(d.tool, alias, options.model)
+						fn, _, err := responsesToolToInteractionsFunction(d.tool, alias, options.model)
 						if err != nil {
 							return nil, err
 						}

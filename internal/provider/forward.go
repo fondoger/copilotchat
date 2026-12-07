@@ -15,15 +15,15 @@ type RawClient interface {
 }
 
 type RawRequest struct {
-	Endpoint, ConversationID string
-	RawQuery                 string
-	Body                     []byte
-	Header                   http.Header
-	AgentInitiated, Vision   bool
+	Endpoint, ConversationID       string
+	RawQuery                       string
+	Body                           []byte
+	Header                         http.Header
+	AgentInitiated, Vision, Stream bool
 }
 
 func InferencePath(path string) bool {
-	return path == "/v1/messages" || path == "/v1/messages/count_tokens" || path == "/responses" || path == "/responses/compact" || path == "/responses/input_tokens" || path == "/chat/completions"
+	return path == "/v1/messages" || path == "/v1/messages/count_tokens" || path == "/responses" || path == "/responses/compact" || path == "/responses/input_tokens" || path == "/interactions" || path == "/chat/completions"
 }
 
 // CopyProtocolHeaders carries protocol extensions, never agent credentials,
