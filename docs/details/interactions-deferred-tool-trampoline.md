@@ -4,7 +4,7 @@
 
 ## 一、背景
 
-`/interactions` 上游没有原生动态工具加载语法（Anthropic 的 `tool_reference` / `tool_addition`，OpenAI Responses 的 `tool_search_output` / `additional_tools`）。向顶层 `tools` 追加新工具会改变对话历史之前的公共前缀，导致隐式前缀缓存失效。
+Google 原生 Gemini Interactions API（`v1beta` Preview）虽已推出 Tool Retrieval（`tool_search` / `defer_loading: true`），但 GitHub Copilot `/interactions` 网关当前仅放行 `type: "function"` 工具，会直接以 HTTP 400 拒绝 `type: "tool_search"` 与 `function_result.result` 中的 `type: "function"` 块（实测记录见 `docs/exploration/20261207-github-copilot-interactions-api.md` 第 2.5 节）。向顶层 `tools` 追加新工具会改变对话历史之前的公共前缀，导致隐式前缀缓存失效。
 
 固定分发方案将顶层 `tools` 锁定为「直接工具 + 搜索入口 + 单个固定分发工具」。动态发现的延迟工具保留在 `input[]` 历史中原位展开，模型通过调用分发工具执行它们，网关在响应侧解包为客户端期望的真实工具调用，在后续历史回放时重新包装。
 
