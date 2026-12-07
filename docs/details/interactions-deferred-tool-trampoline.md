@@ -116,6 +116,22 @@ Schema:
 | 模型省略 `arguments` 或传入 `null` / 空字符串 | 视为 `{}` |
 | 模型把 `arguments` 双重编码为 JSON 字符串 | 二次解码为 JSON 对象 |
 | 模型省略 `arguments` 键、把目标参数拍平在与 `name` 同级 | 收集除 `name` 外的其余键作为目标参数对象 |
-| 模型通过 `invoke_deferred_tool` 调用直接工具 | 正常解包为该直接工具调用 |
+| 模型通过 `invoke_deferred_tool` 调用直接工具 | 正常解包为该直接工具调用，后续历史按直接调用回放 |
 | 模型递归调用 `invoke_deferred_tool` 自身（且无同名延迟工具） | 拒绝该调用 |
 | 输出达到上限（`status: "incomplete"`）导致分发工具 JSON 被截断 | 丢弃未完成的未发布分发调用，按 `max_tokens` / `incomplete` 收尾 |
+
+## 六、直接工具误包回放的缓存实测
+
+模型偶发将顶层直接工具（如 `Read`）包进 `invoke_deferred_tool` 时，当轮出站解包为直接工具调用，下一轮历史按直接 `function_call` / `function_result` 回放。在 GitHub Copilot `/interactions`（`gemini-4-neon`）上对该回放方式做 41k token 级 A/B 实测：
+
+- 两组使用独立随机前缀与独立 `ConversationID`，顶层工具均为 `Read` + `invoke_deferred_tool`。
+- Turn 1 均由模型产出带 `signature` 的 `thought` 与 `function_call(invoke_deferred_tool, {"name": "Read", "arguments": {"file_path": "main.go"}})`。
+- 对照组 A 在 Turn 2、3 原样回放 `invoke_deferred_tool`；实验组 B 保留 Turn 1 原始 `thought`（含 `signature`），将 `function_call` 与 `function_result` 改写为直接调用 `Read`。
+
+| 轮次 | 对照组 A（原样保留 `invoke_deferred_tool`） | 实验组 B（改写为直接调用 `Read`） |
+| --- | --- | --- |
+| Turn 1 | HTTP 200，`Input: 40,788`，`Cached: 0`（`sig_len=608`） | HTTP 200，`Input: 41,471`，`Cached: 0`（`sig_len=544`） |
+| Turn 2 | HTTP 200，`Input: 40,526`，`Cached: 38,312`（94.5%） | HTTP 200，`Input: 41,594`，`Cached: 39,414`（94.8%） |
+| Turn 3 | HTTP 200，`Input: 40,615`，`Cached: 38,477`（94.7%） | HTTP 200，`Input: 41,669`，`Cached: 39,545`（94.9%） |
+
+改写位于 Turn 1 输入前缀之后的新增尾部，Turn 2 命中率与对照组一致，Turn 3 缓存继续向前增长；保留原始 `thought.signature` 紧跟改写后的直接调用可通过服务端校验并返回 HTTP 200。
