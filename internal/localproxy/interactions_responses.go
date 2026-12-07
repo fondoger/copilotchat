@@ -615,7 +615,7 @@ func interactionToResponse(interaction object, model, upstreamModel string, brid
 					"type":    "message",
 					"id":      fmt.Sprintf("%s_msg_%d", respID, msgSeq),
 					"role":    "assistant",
-					"status":  status,
+					"status":  "completed",
 					"content": []any{object{"type": "output_text", "text": s, "annotations": []any{}}},
 				})
 				msgSeq++
@@ -924,11 +924,7 @@ func (s *interactionsResponsesStream) handleStepStop(index int) error {
 		if err := s.emitMessagePartClose(st.outputIndex, st.itemID, part, ""); err != nil {
 			return err
 		}
-		itemStatus := "completed"
-		if s.status == "incomplete" {
-			itemStatus = "incomplete"
-		}
-		item := object{"type": "message", "id": st.itemID, "role": "assistant", "status": itemStatus, "content": []any{part}}
+		item := object{"type": "message", "id": st.itemID, "role": "assistant", "status": "completed", "content": []any{part}}
 		s.output[st.outputIndex] = item
 		return s.send("response.output_item.done", object{"output_index": st.outputIndex, "item": item})
 	case "function_call":
