@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fondoger/copilotchat/internal/provider"
 )
 
 func clientModelIDs(models []Model, desktop bool) []Model {
@@ -81,7 +83,7 @@ func claudeModelLine(id string) string {
 func anthropicCapabilities(model Model) object {
 	m := model.Model
 	native := supports(m, "/v1/messages")
-	chatOnly := !native && !supports(m, "/responses")
+	interactions := supports(m, provider.InteractionsEndpoint)
 	effort := capability(false)
 	for _, level := range []string{"low", "medium", "high", "xhigh", "max"} {
 		supported := slices.Contains(m.ThinkingEfforts, level)
@@ -93,13 +95,13 @@ func anthropicCapabilities(model Model) object {
 	defaults := object{
 		"batch": capability(false), "citations": capability(false), "code_execution": capability(false),
 		"context_management": object{"supported": false, "clear_thinking_20251015": nil, "clear_tool_uses_20250919": nil, "compact_20260112": nil},
-		"effort":             effort, "image_input": capability(m.Vision), "pdf_input": capability(m.PDF && !chatOnly),
+		"effort":             effort, "image_input": capability(m.Vision), "pdf_input": capability(m.PDF),
 		"server_tools":       object{"supported": false, "code_execution": capability(false), "web_search": capability(false)},
 		"structured_outputs": capability(m.StructuredOutputs),
 		"thinking": object{"supported": m.Reasoning, "types": object{
 			"adaptive": capability(m.AdaptiveThinking || (!native && len(m.ThinkingEfforts) > 0)),
 			"enabled":  capability(m.Reasoning && (!native || m.MaxThinkingBudget > 0)),
-			"disabled": capability(!native || !m.Reasoning), "between_tools": capability(false),
+			"disabled": capability(!interactions && (!native || !m.Reasoning)), "between_tools": capability(false),
 		}},
 	}
 	result, err := decodeObject(m.Capabilities)
@@ -121,9 +123,6 @@ func anthropicCapabilities(model Model) object {
 	if !native {
 		for _, key := range []string{"citations", "code_execution", "context_management", "server_tools"} {
 			result[key] = defaults[key]
-		}
-		if chatOnly {
-			result["pdf_input"] = capability(false)
 		}
 	}
 	return result
@@ -192,7 +191,7 @@ func writeAnthropicModels(w http.ResponseWriter, r *http.Request, models []Model
 	}
 	filtered := []Model{}
 	for _, model := range clientModelIDs(models, desktop) {
-		if supportsMessages(model.Model) && slices.Contains(lifecycles, modelLifecycle(model)) {
+		if SupportsAgentInference(model.Model) && slices.Contains(lifecycles, modelLifecycle(model)) {
 			filtered = append(filtered, model)
 		}
 	}

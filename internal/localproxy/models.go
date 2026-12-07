@@ -69,10 +69,7 @@ func NameModels(models []Model, providers []ProviderIdentity) []Model {
 	return result
 }
 
-func supportsMessages(m provider.Model) bool {
-	return supports(m, "/v1/messages") || supports(m, "/responses") || supports(m, "/chat/completions")
-}
-
-func supportsResponses(m provider.Model) bool {
-	return supports(m, "/responses") || supports(m, "/v1/messages") || supports(m, "/chat/completions")
+// SupportsAgentInference reports whether the gateway can serve this model over Messages and Responses.
+func SupportsAgentInference(m provider.Model) bool {
+	return supports(m, "/v1/messages") || supports(m, "/responses") || m.Endpoint == provider.InteractionsEndpoint
 }

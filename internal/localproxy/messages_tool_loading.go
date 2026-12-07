@@ -16,7 +16,7 @@ func convertMessagesToolAddition(block object, model provider.Model) (object, er
 }
 
 func messagesFunctionTool(tool object, model provider.Model) (object, error) {
-	name, strict, err := validateMessagesFunctionTool(tool, model, "Responses bridge")
+	name, strict, err := validateMessagesFunctionTool(tool, model.StructuredOutputs, "Responses bridge")
 	if err != nil {
 		return nil, err
 	}
@@ -99,12 +99,12 @@ func validateMessagesBridgeFeatures(src object) error {
 	// silently discard them when clients enable experimental API features.
 	for _, key := range []string{"container", "mcp_servers", "inference_geo", "speed"} {
 		if src[key] != nil {
-			return fmt.Errorf("%s is not supported by the Responses bridge", key)
+			return fmt.Errorf("%s is not supported on translated Messages requests", key)
 		}
 	}
 	for _, value := range array(src["messages"]) {
 		if obj(value)["context_management"] != nil {
-			return errors.New("message context_management is not supported by the Responses bridge")
+			return errors.New("message context_management is not supported on translated Messages requests")
 		}
 	}
 	return nil
@@ -114,14 +114,14 @@ func validateMessagesContextManagement(value any) error {
 	config := obj(value)
 	edits := array(config["edits"])
 	if len(config) != 1 || edits == nil {
-		return errors.New("context_management requires an edits array for the Responses bridge")
+		return errors.New("context_management requires an edits array")
 	}
 	for _, value := range edits {
 		edit := obj(value)
 		// Claude Code sends keep: all even on ordinary requests. Retaining
 		// every thinking block matches the bridge's existing reasoning replay.
 		if len(edit) != 2 || edit["type"] != "clear_thinking_20251015" || edit["keep"] != "all" {
-			return errors.New("context_management only supports clear_thinking_20251015 with keep: all in the Responses bridge")
+			return errors.New("context_management only supports clear_thinking_20251015 with keep: all on translated Messages requests")
 		}
 	}
 	return nil

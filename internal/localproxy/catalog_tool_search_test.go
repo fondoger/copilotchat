@@ -16,7 +16,7 @@ func TestCodexCatalogSearchCapability(t *testing.T) {
 		{"gpt-public-alias", provider.Model{ID: "grok-4.7", Endpoint: "/responses", Tools: true}, false},
 		{"other-responses", provider.Model{ID: "mai-code", Endpoint: "/responses", Tools: true}, false},
 		{"messages-tools", provider.Model{ID: "claude", Endpoint: "/v1/messages", Tools: true}, true},
-		{"chat-tools", provider.Model{ID: "gemini-4-neon", Endpoint: "/chat/completions", Tools: true}, true},
+		{"interactions-tools", provider.Model{ID: "gemini-4-neon", Endpoint: provider.InteractionsEndpoint, Tools: true}, true},
 		{"no-tools", provider.Model{ID: "gpt", Endpoint: "/responses"}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {

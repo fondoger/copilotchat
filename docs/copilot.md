@@ -35,13 +35,16 @@ Advertised endpoints take precedence in this order:
 
 | Endpoint | Request format | Text stream |
 | --- | --- | --- |
+| `/interactions` | Gemini ordered `input` steps, `store: false`, `generation_config` and function tools | `step.delta` with `delta.type: "text"` |
 | `/v1/messages` | Anthropic `messages`, top-level `system`, `max_tokens`, `tools[].input_schema` | `content_block_delta.delta.text` |
 | `/responses` | OpenAI Responses `input`, `store: false`, `include: ["reasoning.encrypted_content"]`, function tools | `response.output_text.delta` |
 | `/chat/completions` | OpenAI-compatible `messages` and `tools[].function` | `choices[0].delta.content` |
 
-If endpoint metadata is absent, GPT generation 5 and later (except `gpt-5-mini`), Grok, and MAI Code use Responses; other models use Chat Completions. This fallback matches the inspected OpenCode source.
+If endpoint metadata is absent, GPT generation 5 and later (except `gpt-5-mini`), Grok, and MAI Code use Responses; other models use Chat Completions. This fallback matches the inspected OpenCode source. Gemini 4 Neon is available when the catalog advertises `/interactions`. The Gateway translates both Messages and Responses to it.
 
 Every inference request includes `Content-Type: application/json`, `Accept: text/event-stream`, `Authorization: Bearer <token>`, an application User-Agent, `Openai-Intent: conversation-edits`, `X-GitHub-Api-Version: 2026-08-01`, and `X-Interaction-Type: conversation-agent`. `ConversationID` supplies `X-Interaction-Id`, `X-Session-Id`, and `x-session-affinity`; callers retain the same ID for follow-ups and tool continuations. `x-initiator` is `user` for a user turn and `agent` for a tool continuation. Background requests, including native chat title generation, set `Request.Background` and use `conversation-background` with `x-initiator: agent`. Image input adds `Copilot-Vision-Request: true`. Anthropic requests also include `anthropic-version: 2023-06-01` and `anthropic-beta: interleaved-thinking-2025-05-14`.
+
+Interactions also uses `X-Client-Session-Id` for session affinity. Non-streaming Gateway translations request `Accept: application/json`.
 
 Image attachments are supplied as base64 bytes and serialized in each endpoint's image format. UTF-8 text attachments are appended to the message with their filenames. PDF attachments are accepted only when model metadata advertises PDF support and the endpoint supports them. Unsupported binary files produce a useful error rather than being silently dropped.
 
@@ -51,6 +54,7 @@ Cache hits are reported by the service and depend on an unchanged, sufficiently 
 
 | Route | Cache request behavior |
 | --- | --- |
+| Interactions | Stable session headers and full ordered history with `store: false`; the service reports implicit prefix-cache hits. |
 | Responses | A stable `prompt_cache_key` is the 64-character SHA-256 digest of `ConversationID`. No key is invented when the ID is absent. Requests continue to send full history with `store: false`; caching does not use `previous_response_id`. |
 | Chat Completions | Stable session headers supply routing affinity. No `prompt_cache_key` body field or Anthropic `cache_control` is sent because Copilot does not advertise their support on this route. |
 | Anthropic Messages | Up to four `cache_control: {type: "ephemeral"}` breakpoints mark the last tool definition, first and last distinct system blocks, and the latest cacheable conversation block. The conversation boundary advances after tool results and follow-ups. Thinking/signature/redacted blocks are never marked or rewritten. |
@@ -65,6 +69,7 @@ A short prompt, first cache write, expired/evicted cache, changed model/tools/sy
 
 | Route | `Request.ReasoningEffort` | `Request.ThinkingBudgetTokens` |
 | --- | --- | --- |
+| Interactions | `generation_config: {thinking_level: effort, thinking_summaries: "auto"}` | Unsupported |
 | Responses | `reasoning: {effort, summary: "auto"}` | Unsupported |
 | Chat Completions | `reasoning_effort: effort` | `thinking_budget: tokens` |
 | Anthropic Messages, adaptive | `thinking: {type: "adaptive", display: "summarized"}`, `output_config: {effort}` | Unsupported |
@@ -76,7 +81,7 @@ The client rejects an unadvertised effort, an out-of-range budget, or simultaneo
 
 Use `Stream(ctx, request, onDelta)` for text-only interaction. `StreamWithTools` returns a `Completion` containing the text, tool calls, provider reasoning metadata, usage, and timings. Both legacy callbacks receive answer text only. `StreamWithEvents` additionally reports `StreamEvent{Kind: EventReasoning, Delta: ...}` for provider-visible reasoning, and `EventText` for answer text. Callbacks run synchronously on the calling goroutine; UI code must marshal updates onto its UI thread.
 
-Visible reasoning comes only from Chat `reasoning_text`, Responses `reasoning_summary_text.delta`, and Anthropic `thinking` text, or their ordinary JSON equivalents. The client does not decode encrypted reasoning or emit signatures, opaque state, or redacted blocks. A provider may return no visible reasoning even when thinking is enabled.
+Visible reasoning comes from Interactions `thought_summary`, Chat `reasoning_text`, Responses `reasoning_summary_text.delta`, and Anthropic `thinking` text, or their ordinary JSON equivalents. The client does not decode encrypted reasoning or emit signatures, opaque state, or redacted blocks. A provider may return no visible reasoning even when thinking is enabled.
 
 ```go
 result, err := client.StreamWithTools(ctx, request, appendVisibleText)
@@ -95,7 +100,7 @@ for _, call := range result.ToolCalls {
 // If tools were returned, request the next model turn with the expanded history.
 ```
 
-`Tool.InputSchema` is a JSON-schema object. `ToolCall.Arguments` is a complete JSON object string, validated after streaming. Tool execution and iteration limits belong to the application. `Completion.AssistantMessage()` retains the opaque reasoning state needed by later turns, including Copilot Chat reasoning signatures and encrypted Responses reasoning items.
+`Tool.InputSchema` is a JSON-schema object. `ToolCall.Arguments` is a complete JSON object string, validated after streaming. Tool execution and iteration limits belong to the application. `Completion.AssistantMessage()` retains the opaque reasoning state needed by later turns, including Interactions thought signatures and encrypted Responses reasoning items.
 
 SSE parsing handles comments, CRLF, multiline data, UTF-8, large chunks, and final events without a trailing blank line. API errors, invalid JSON, incomplete streams, output limits, and cancellation return errors while preserving accumulated text. HTTP redirects are disabled so credentials cannot be forwarded to redirect destinations. No request bodies or credentials are logged.
 
@@ -106,6 +111,7 @@ SSE parsing handles comments, CRLF, multiline data, UTF-8, large chunks, and fin
 | Route | Input tokens | Output tokens | Cached input tokens |
 | --- | --- | --- | --- |
 | Chat Completions | `prompt_tokens` | `completion_tokens` | `prompt_tokens_details.cached_tokens` |
+| Interactions | `total_input_tokens` | `total_output_tokens + total_thought_tokens` | `total_cached_tokens` |
 | Responses | `input_tokens` | `output_tokens` | `input_tokens_details.cached_tokens` |
 | Anthropic Messages | `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` | `output_tokens` | `cache_read_input_tokens` |
 
@@ -119,7 +125,7 @@ OpenCode uses `gpt-4o-mini` when the live account model list contains it, with a
 
 ## Validation and limitations
 
-`go test ./internal/provider/...` uses mock HTTP servers and transports to cover public/enterprise domain and credential isolation, device polling and cancellation, invalid verification URLs, entitlement rejection, live capability flags, exact effort lists, thinking request validation for all three routes, streamed tool calls, visible versus opaque reasoning, usage and missing-count semantics, non-streaming responses, local timings, attachments, SSE framing, and failure/partial-result handling. Cache tests verify stable routing across follow-ups and tool continuations, unchanged message/tool prefixes, the four-breakpoint limit, signed-history preservation, and distinct cache-write/cache-read accounting. These tests verify the request contract and parsing; their simulated cache-hit response is not evidence of a real Copilot cache hit. They do not require credentials or consume account quota. Live end-to-end authorization and inference require an entitled GitHub account and are not claimed by the test suite; enterprise behavior has been checked against protocol mocks rather than a real enterprise tenant.
+`go test ./internal/provider/...` uses mock HTTP servers and transports to cover public/enterprise domain and credential isolation, device polling and cancellation, invalid verification URLs, entitlement rejection, live capability flags, exact effort lists, thinking request validation across the inference routes, streamed tool calls, visible versus opaque reasoning, usage and missing-count semantics, non-streaming responses, local timings, attachments, SSE framing, and failure/partial-result handling. Cache tests verify stable routing across follow-ups and tool continuations, unchanged message/tool prefixes, the four-breakpoint limit, signed-history preservation, and distinct cache-write/cache-read accounting. These tests verify the request contract and parsing; their simulated cache-hit response is not evidence of a real Copilot cache hit. They do not require credentials or consume account quota. Live end-to-end authorization and inference require an entitled GitHub account and are not claimed by the test suite; enterprise behavior has been checked against protocol mocks rather than a real enterprise tenant.
 
 Limited live verification on public GitHub Copilot has confirmed a Responses-route cache read with synthetic context. That result does not guarantee cache hits for other models or histories; regular tests remain offline, and Anthropic/Chat cache behavior remains subject to service policy.
 

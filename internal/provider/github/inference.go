@@ -31,6 +31,9 @@ func (c *Client) PrepareInference(ctx context.Context, request provider.Request,
 		req.Header.Set("X-Interaction-Id", request.ConversationID)
 		req.Header.Set("X-Session-Id", request.ConversationID)
 		req.Header.Set("x-session-affinity", request.ConversationID)
+		if model.Endpoint == provider.InteractionsEndpoint {
+			req.Header.Set("X-Client-Session-Id", request.ConversationID)
+		}
 	}
 	initiator := "user"
 	if request.Background || (len(request.Messages) > 0 && request.Messages[len(request.Messages)-1].Role != "user") {

@@ -9,7 +9,7 @@ import (
 )
 
 func (c *Client) Forward(ctx context.Context, raw provider.RawRequest) (*http.Response, error) {
-	if !provider.InferencePath(raw.Endpoint) {
+	if !provider.InferencePath(raw.Endpoint) && raw.Endpoint != provider.InteractionsEndpoint {
 		return nil, errors.New("unsupported inference path")
 	}
 	if err := c.loadAccount(ctx); err != nil {
@@ -19,9 +19,16 @@ func (c *Client) Forward(ctx context.Context, raw provider.RawRequest) (*http.Re
 	if err != nil {
 		return nil, err
 	}
-	provider.CopyProtocolHeaders(req.Header, raw.Header)
-	if raw.Endpoint == "/responses/compact" || raw.Endpoint == "/responses/input_tokens" || raw.Endpoint == "/v1/messages/count_tokens" {
+	switch raw.Endpoint {
+	case provider.InteractionsEndpoint:
+		if !raw.Stream {
+			req.Header.Set("Accept", "application/json")
+		}
+	case "/responses/compact", "/responses/input_tokens", "/v1/messages/count_tokens":
+		provider.CopyProtocolHeaders(req.Header, raw.Header)
 		req.Header.Set("Accept", "application/json")
+	default:
+		provider.CopyProtocolHeaders(req.Header, raw.Header)
 	}
 	req.URL.RawQuery = raw.RawQuery
 	return c.Do(req)

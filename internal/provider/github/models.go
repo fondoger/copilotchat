@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -33,6 +34,14 @@ func (c *Client) Models(ctx context.Context) ([]provider.Model, error) {
 			continue
 		}
 		model := remote.Model(modelEndpoint(remote.ID, remote.Endpoints))
+		if model.Endpoint == provider.InteractionsEndpoint {
+			model.Endpoints = slices.DeleteFunc(model.Endpoints, func(endpoint string) bool {
+				return endpoint == "/chat/completions"
+			})
+		} else if model.ID == "gemini-4-neon" {
+			// Some account catalogs may not advertise the new route yet.
+			continue
+		}
 		cache[model.ID] = model
 		if remote.Picker == nil || *remote.Picker {
 			models = append(models, model)
@@ -70,11 +79,9 @@ func (c *Client) LookupModel(ctx context.Context, id string) (provider.Model, er
 }
 
 func modelEndpoint(id string, advertised []string) string {
-	for _, preferred := range []string{"/v1/messages", "/responses", "/chat/completions"} {
-		for _, endpoint := range advertised {
-			if endpoint == preferred {
-				return preferred
-			}
+	for _, preferred := range []string{provider.InteractionsEndpoint, "/v1/messages", "/responses", "/chat/completions"} {
+		if slices.Contains(advertised, preferred) {
+			return preferred
 		}
 	}
 	if strings.HasPrefix(id, "gpt-") && !strings.HasPrefix(id, "gpt-5-mini") {

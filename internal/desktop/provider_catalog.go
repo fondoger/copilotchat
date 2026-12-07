@@ -15,7 +15,9 @@ func githubCatalogBinding(token []byte) string {
 	if len(token) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("github:%x", sha256.Sum256(token))
+	// Endpoint selection is persisted with the catalog. Refresh pre-Interactions
+	// snapshots before exposing them to the desktop picker or gateway.
+	return fmt.Sprintf("github:v2:%x", sha256.Sum256(token))
 }
 
 // Disk snapshots populate the picker only. The inference clients still validate

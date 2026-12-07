@@ -183,7 +183,7 @@ func completeToolHistory(messages []provider.Message) []provider.Message {
 	var pending []provider.ToolCall
 	flush := func() {
 		for _, call := range pending {
-			out = append(out, provider.Message{Role: "tool", ToolCallID: call.ID,
+			out = append(out, provider.Message{Role: "tool", ToolCallID: call.ID, ToolResultError: true,
 				Content: "This tool call was interrupted before its result was recorded. Do not assume it succeeded or repeat it without asking the user."})
 		}
 		pending = nil
@@ -203,7 +203,7 @@ func completeToolHistory(messages []provider.Message) []provider.Message {
 		if message.Role == "assistant" && len(message.ToolCalls) > 0 {
 			calls := make([]provider.ToolCall, 0, len(message.ToolCalls))
 			for _, call := range message.ToolCalls {
-				var arguments map[string]any
+				var arguments map[string]json.RawMessage
 				if call.ID != "" && call.Name != "" && json.Unmarshal([]byte(call.Arguments), &arguments) == nil && arguments != nil {
 					calls = append(calls, call)
 				}
@@ -482,12 +482,14 @@ func (a *app) runReply(ctx context.Context, client provider.Client, req provider
 		toolRounds++
 		for _, call := range completion.ToolCalls {
 			tool, ok := tools[call.Name]
-			result := ""
+			result, isError := "", true
 			if !ok {
 				result = "Tool is not available."
 			} else {
 				var arguments map[string]any
-				if err := json.Unmarshal([]byte(call.Arguments), &arguments); err != nil || arguments == nil {
+				decoder := json.NewDecoder(strings.NewReader(call.Arguments))
+				decoder.UseNumber()
+				if !json.Valid([]byte(call.Arguments)) || decoder.Decode(&arguments) != nil || arguments == nil {
 					result = "Tool arguments must be a JSON object."
 				} else {
 					approved := make(chan bool, 1)
@@ -518,8 +520,8 @@ func (a *app) runReply(ctx context.Context, client provider.Client, req provider
 						if err != nil {
 							result = "Tool failed: " + err.Error()
 						} else {
-							result = output.Text()
-							if output.IsError {
+							result, isError = output.Text(), output.IsError
+							if isError {
 								result = "Tool reported an error: " + result
 							}
 						}
@@ -527,7 +529,7 @@ func (a *app) runReply(ctx context.Context, client provider.Client, req provider
 					}
 				}
 			}
-			appendWire(provider.Message{Role: "tool", ToolCallID: call.ID, Content: result})
+			appendWire(provider.Message{Role: "tool", ToolCallID: call.ID, Content: result, ToolResultError: isError})
 			publish()
 		}
 		if display.Len() > 0 {

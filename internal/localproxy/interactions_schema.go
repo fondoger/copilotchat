@@ -1,46 +1,9 @@
 package localproxy
 
-import (
-	"errors"
-	"io"
-	"slices"
-	"strings"
-)
-
-const (
-	chatMessagesReasoningPrefix  = "copilotchat-chat:"
-	chatResponsesReasoningPrefix = "copilotchat-chat-v1:"
-)
-
-func encodeChatReasoning(prefix, modelID, opaque, rtext string) string {
-	payload := object{}
-	if modelID != "" {
-		payload["model"] = modelID
-	}
-	if opaque != "" {
-		payload["opaque"] = opaque
-	}
-	if rtext != "" {
-		payload["text"] = rtext
-	}
-	return encodeZlibEnvelope(prefix, payload)
-}
-
-func decodeChatReasoning(prefix, expectedModel, encoded string) (opaque, rtext string, ok bool, err error) {
-	item, matched, err := decodeZlibEnvelope(prefix, "Chat Completions reasoning signature", encoded)
-	if !matched || err != nil {
-		return "", "", matched, err
-	}
-	if origin := text(item["model"]); origin != "" && expectedModel != "" && origin != expectedModel {
-		return "", "", false, nil
-	}
-	return text(item["opaque"]), text(item["text"]), true, nil
-}
-
-// normalizeChatToolSchema produces a pure, deterministic JSON Schema safe for
-// strict Chat Completions backends such as Gemini (e.g. pruning undeclared
+// normalizeFunctionSchema produces a pure, deterministic JSON Schema safe for
+// Gemini function declarations (e.g. pruning undeclared
 // required fields, fixing Draft-04 boolean bounds and type arrays).
-func normalizeChatToolSchema(schema any) object {
+func normalizeFunctionSchema(schema any) object {
 	out := normalizeSchemaNode(schema)
 	if out == nil {
 		out = object{}
@@ -183,65 +146,4 @@ func normalizeSchemaNode(v any) object {
 		dst["properties"] = object{}
 	}
 	return dst
-}
-
-func readChatEvents(r io.Reader, onChunk func(object) error) (bool, error) {
-	return readSSEObjects(r, "Chat Completions", true, onChunk)
-}
-
-func chatToMessagesUsage(u object) object {
-	prompt, cached, output := chatUsageCounts(u)
-	return object{
-		"input_tokens":                prompt - cached,
-		"output_tokens":               output,
-		"cache_read_input_tokens":     cached,
-		"cache_creation_input_tokens": 0,
-	}
-}
-
-func chatToResponsesUsage(u object) object {
-	prompt, cached, output := chatUsageCounts(u)
-	reasoning := max(0, number(obj(u["completion_tokens_details"])["reasoning_tokens"]))
-	if reasoning == 0 {
-		reasoning = max(0, number(u["reasoning_tokens"]))
-	}
-	return object{
-		"input_tokens":          prompt,
-		"output_tokens":         output,
-		"total_tokens":          prompt + output,
-		"input_tokens_details":  object{"cached_tokens": cached},
-		"output_tokens_details": object{"reasoning_tokens": reasoning},
-	}
-}
-
-// chatTextOrParts returns a deterministic wire shape: plain string when all
-// parts are text, and a content-part array only when non-text parts exist.
-func chatTextOrParts(parts []object) any {
-	hasNonText := slices.ContainsFunc(parts, func(p object) bool { return text(p["type"]) != "text" })
-	if !hasNonText {
-		var texts []string
-		for _, p := range parts {
-			texts = append(texts, text(p["text"]))
-		}
-		return strings.Join(texts, "\n\n")
-	}
-	out := make([]any, 0, len(parts))
-	for _, p := range parts {
-		out = append(out, p)
-	}
-	return out
-}
-
-func chatStreamError(chunk object) error {
-	if chunk["error"] == nil {
-		return nil
-	}
-	message := text(obj(chunk["error"])["message"])
-	if message == "" {
-		message = text(chunk["error"])
-	}
-	if message == "" {
-		message = "Upstream Chat Completions stream error"
-	}
-	return errors.New(message)
 }

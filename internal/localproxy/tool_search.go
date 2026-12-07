@@ -17,10 +17,10 @@ func usesNativeToolSearch(modelID string) bool {
 }
 
 type toolSearchOptions struct {
-	replay     bool
-	native     bool
-	trampoline bool
-	model      provider.Model
+	replay   bool
+	native   bool
+	deferred bool
+	model    provider.Model
 }
 
 type toolIdentity struct {
@@ -30,7 +30,7 @@ type toolIdentity struct {
 type toolSearchContext struct {
 	aliases        map[string]toolIdentity
 	names          map[toolIdentity]string
-	trampoline     *chatToolTrampoline
+	deferred       *deferredToolAdapter
 	deferredCustom map[string]bool
 }
 
@@ -145,7 +145,7 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 			relevant = true
 		}
 	}
-	useTrampoline := options.trampoline && (searchDeclared || hasDeferred)
+	useTrampoline := options.deferred && (searchDeclared || hasDeferred)
 	var c *toolSearchContext
 	if relevant {
 		c = newToolSearchContext()
@@ -324,7 +324,7 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 					return nil
 				}
 				if !directNames[alias] {
-					if _, isCustom, err := responsesToolToChatFunction(d.tool, alias, options.model); err != nil {
+					if _, isCustom, err := interactionsResponsesTool(d.tool, alias, options.model); err != nil {
 						return err
 					} else if isCustom {
 						deferredCustom[alias] = true
@@ -368,14 +368,14 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 			}
 		}
 	}
-	var trampoline *chatToolTrampoline
+	var trampoline *deferredToolAdapter
 	if useTrampoline {
-		trampoline = newChatToolTrampoline(directNames)
+		trampoline = newDeferredToolAdapter(directNames)
 		for name := range deferredLoaded {
 			trampoline.deferred[name] = true
 		}
-		tools = append(tools, trampoline.responsesToolDefinition())
-		c.trampoline = trampoline
+		tools = append(tools, trampoline.toolDefinition())
+		c.deferred = trampoline
 		c.deferredCustom = deferredCustom
 	}
 	if _, exists := src["tools"]; exists || len(tools) > 0 {
@@ -412,7 +412,7 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 							sections = append(sections, fmt.Sprintf("Historical tool search result %q (not currently available).", alias))
 							continue
 						}
-						fn, _, err := responsesToolToChatFunction(d.tool, alias, options.model)
+						fn, _, err := interactionsResponsesTool(d.tool, alias, options.model)
 						if err != nil {
 							return nil, err
 						}
@@ -497,13 +497,6 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 			return nil, errors.New("tool_choice names an unavailable tool")
 		}
 		choice = cloneToolObject(choice)
-		if useTrampoline && !directNames[alias] {
-			trampoline.forcedTool = alias
-			choice["type"] = "function"
-			choice["name"] = trampoline.name
-			delete(choice, "namespace")
-			return choice, nil
-		}
 		choice["name"] = alias
 		if kind == "tool_search" {
 			choice["type"] = "function"

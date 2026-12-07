@@ -8,31 +8,31 @@ import (
 )
 
 const (
-	chatTrampolineDefaultName  = "invoke_deferred_tool"
-	chatTrampolineFallbackBase = "cc_invoke_deferred_tool"
+	deferredToolDefaultName  = "invoke_deferred_tool"
+	deferredToolFallbackBase = "cc_invoke_deferred_tool"
 
-	chatTrampolineToolDescription = "Invoke a dynamically loaded tool whose definition appeared in conversation history (for example via tool search results or mid-conversation tool additions). Call tools already listed in the top-level tool list directly."
-	chatTrampolineNameParamDesc   = "Exact name of the dynamically loaded tool to invoke."
-	chatTrampolineArgsParamDesc   = "JSON object of arguments matching the target tool's parameter schema. Use {} when the tool takes no arguments."
+	deferredToolToolDescription = "Invoke a dynamically loaded tool whose definition appeared in conversation history (for example via tool search results or mid-conversation tool additions). Call tools already listed in the top-level tool list directly."
+	deferredToolNameParamDesc   = "Exact name of the dynamically loaded tool to invoke."
+	deferredToolArgsParamDesc   = "JSON object of arguments matching the target tool's parameter schema. Use {} when the tool takes no arguments."
 )
 
-type chatTrampolineInlineSpec struct {
+type deferredToolInlineSpec struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	Parameters  any    `json:"parameters"`
 	Strict      bool   `json:"strict,omitempty"`
 }
 
-type chatTrampolineCallPayload struct {
+type deferredToolCallPayload struct {
 	Name      string `json:"name"`
 	Arguments any    `json:"arguments"`
 }
 
-// chatToolTrampoline keeps top-level Chat Completions tools invariant across
+// deferredToolAdapter keeps top-level tool definitions stable across
 // dynamic tool discovery (Claude Code ToolSearch / defer_loading / tool_addition
 // and Codex tool_search / tool_search_output) so upstream implicit prefix
-// caching is never invalidated by tool-list mutations.
-type chatToolTrampoline struct {
+// caching can reuse earlier turns.
+type deferredToolAdapter struct {
 	name       string            // Fixed top-level trampoline tool name.
 	direct     map[string]bool   // Top-level direct tool names (excluding the trampoline itself).
 	deferred   map[string]bool   // Deferred tools available via the trampoline in this request.
@@ -40,8 +40,8 @@ type chatToolTrampoline struct {
 	forcedTool string            // Non-empty when tool_choice targeted a deferred tool.
 }
 
-func newChatToolTrampoline(direct map[string]bool) *chatToolTrampoline {
-	return &chatToolTrampoline{
+func newDeferredToolAdapter(direct map[string]bool) *deferredToolAdapter {
+	return &deferredToolAdapter{
 		name:     pickTrampolineToolName(direct),
 		direct:   direct,
 		deferred: map[string]bool{},
@@ -50,41 +50,41 @@ func newChatToolTrampoline(direct map[string]bool) *chatToolTrampoline {
 }
 
 func pickTrampolineToolName(direct map[string]bool) string {
-	if !direct[chatTrampolineDefaultName] {
-		return chatTrampolineDefaultName
+	if !direct[deferredToolDefaultName] {
+		return deferredToolDefaultName
 	}
-	if !direct[chatTrampolineFallbackBase] {
-		return chatTrampolineFallbackBase
+	if !direct[deferredToolFallbackBase] {
+		return deferredToolFallbackBase
 	}
 	for i := 2; ; i++ {
-		candidate := fmt.Sprintf("%s_%d", chatTrampolineFallbackBase, i)
+		candidate := fmt.Sprintf("%s_%d", deferredToolFallbackBase, i)
 		if !direct[candidate] {
 			return candidate
 		}
 	}
 }
 
-func (t *chatToolTrampoline) isTrampoline(name string) bool {
+func (t *deferredToolAdapter) isInvocation(name string) bool {
 	return t != nil && name != "" && name == t.name
 }
 
-func (t *chatToolTrampoline) shouldWrapHistoryCall(name string) bool {
+func (t *deferredToolAdapter) shouldWrapHistoryCall(name string) bool {
 	// Client history only contains real client tool calls, never trampoline calls,
 	// so any non-direct tool must be wrapped even if its name matches t.name.
 	return t != nil && name != "" && !t.direct[name]
 }
 
-func chatTrampolineParameters() object {
+func deferredToolParameters() object {
 	return object{
 		"type": "object",
 		"properties": object{
 			"name": object{
 				"type":        "string",
-				"description": chatTrampolineNameParamDesc,
+				"description": deferredToolNameParamDesc,
 			},
 			"arguments": object{
 				"type":                 "object",
-				"description":          chatTrampolineArgsParamDesc,
+				"description":          deferredToolArgsParamDesc,
 				"additionalProperties": true,
 			},
 		},
@@ -92,23 +92,12 @@ func chatTrampolineParameters() object {
 	}
 }
 
-func (t *chatToolTrampoline) chatToolDefinition() object {
-	return object{
-		"type": "function",
-		"function": object{
-			"name":        t.name,
-			"description": chatTrampolineToolDescription,
-			"parameters":  chatTrampolineParameters(),
-		},
-	}
-}
-
-func (t *chatToolTrampoline) responsesToolDefinition() object {
+func (t *deferredToolAdapter) toolDefinition() object {
 	return object{
 		"type":        "function",
 		"name":        t.name,
-		"description": chatTrampolineToolDescription,
-		"parameters":  chatTrampolineParameters(),
+		"description": deferredToolToolDescription,
+		"parameters":  deferredToolParameters(),
 	}
 }
 
@@ -116,13 +105,13 @@ func (t *chatToolTrampoline) responsesToolDefinition() object {
 // the exact history position where it was discovered. Identical repeat
 // references emit a short reminder so earlier turns stay untouched and later
 // turns stay compact; schema changes re-expand the updated definition in place.
-func (t *chatToolTrampoline) formatInlineTool(fn object, namespace, originalName string) (string, error) {
+func (t *deferredToolAdapter) formatInlineTool(fn object, namespace, originalName string) (string, error) {
 	name := text(fn["name"])
 	if name == "" {
 		return "", errors.New("deferred tool is missing its name")
 	}
 	strict, _ := fn["strict"].(bool)
-	spec := chatTrampolineInlineSpec{
+	spec := deferredToolInlineSpec{
 		Name:        name,
 		Description: text(fn["description"]),
 		Parameters:  fn["parameters"],
@@ -150,7 +139,7 @@ func (t *chatToolTrampoline) formatInlineTool(fn object, namespace, originalName
 	), nil
 }
 
-func (t *chatToolTrampoline) forcedToolMessage(targetName string) string {
+func (t *deferredToolAdapter) forcedToolMessage(targetName string) string {
 	return fmt.Sprintf(
 		"Required next tool call: invoke %q using the %q tool with {\"name\": %q, \"arguments\": { ... }}.",
 		targetName, t.name, targetName,
@@ -164,7 +153,7 @@ const maxTrampolineErrorSchemaBytes = 16 * 1024
 // arguments without scrolling far back to the original discovery turn. Using
 // the schema snapshotted at tool_use time guarantees only already-loaded tools
 // are reminded and keeps rendered history byte-invariant for prompt caching.
-func (t *chatToolTrampoline) formatErrorSchemaReminder(name, schema string) string {
+func (t *deferredToolAdapter) formatErrorSchemaReminder(name, schema string) string {
 	if t == nil || name == "" || schema == "" {
 		return ""
 	}
@@ -180,11 +169,11 @@ func (t *chatToolTrampoline) formatErrorSchemaReminder(name, schema string) stri
 	)
 }
 
-func (t *chatToolTrampoline) wrapArguments(targetName string, args any) (string, error) {
+func (t *deferredToolAdapter) wrapArguments(targetName string, args any) (string, error) {
 	if args == nil {
 		args = object{}
 	}
-	encoded, err := json.Marshal(chatTrampolineCallPayload{
+	encoded, err := json.Marshal(deferredToolCallPayload{
 		Name:      targetName,
 		Arguments: args,
 	})
@@ -196,23 +185,23 @@ func (t *chatToolTrampoline) wrapArguments(targetName string, args any) (string,
 
 // unwrapCall decodes a trampoline call's arguments JSON into the real target
 // tool name and arguments object, preserving json.Number precision.
-func (t *chatToolTrampoline) unwrapCall(rawArgs string) (string, object, string, error) {
+func (t *deferredToolAdapter) unwrapCall(rawArgs string) (string, object, string, error) {
 	if strings.TrimSpace(rawArgs) == "" {
-		return "", nil, "", errors.New("Chat Completions trampoline tool call is missing arguments")
+		return "", nil, "", errors.New("deferred invocation call is missing arguments")
 	}
 	parsed, err := decodeObject([]byte(rawArgs))
 	if err != nil {
-		return "", nil, "", fmt.Errorf("Chat Completions trampoline tool arguments are invalid: %w", err)
+		return "", nil, "", fmt.Errorf("deferred invocation arguments are invalid: %w", err)
 	}
 	targetName := strings.TrimSpace(text(parsed["name"]))
 	if targetName == "" {
-		return "", nil, "", errors.New("Chat Completions trampoline tool call is missing target name")
+		return "", nil, "", errors.New("deferred invocation call is missing target name")
 	}
 	if t != nil && targetName == t.name && !t.deferred[targetName] {
-		return "", nil, "", errors.New("Chat Completions trampoline tool cannot invoke itself")
+		return "", nil, "", errors.New("deferred invocation cannot invoke itself")
 	}
 	if t != nil && t.forcedTool != "" && targetName != t.forcedTool {
-		return "", nil, "", fmt.Errorf("Chat Completions trampoline tool invoked %q instead of forced tool %q", targetName, t.forcedTool)
+		return "", nil, "", fmt.Errorf("deferred invocation invoked %q instead of forced tool %q", targetName, t.forcedTool)
 	}
 
 	var targetArgs object
@@ -228,12 +217,12 @@ func (t *chatToolTrampoline) unwrapCall(rawArgs string) (string, object, string,
 			} else {
 				decoded, err := decodeObject([]byte(v))
 				if err != nil {
-					return "", nil, "", fmt.Errorf("Chat Completions trampoline tool arguments string is invalid JSON: %w", err)
+					return "", nil, "", fmt.Errorf("deferred invocation arguments string is invalid JSON: %w", err)
 				}
 				targetArgs = decoded
 			}
 		default:
-			return "", nil, "", errors.New("Chat Completions trampoline tool arguments must be a JSON object")
+			return "", nil, "", errors.New("deferred invocation arguments must be a JSON object")
 		}
 	} else if len(parsed) == 1 {
 		targetArgs = object{}

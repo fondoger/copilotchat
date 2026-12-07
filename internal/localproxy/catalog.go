@@ -21,7 +21,7 @@ func CodexCatalog(models []Model) []byte {
 	data := []map[string]any{}
 	for _, model := range models {
 		m := model.Model
-		if !supportsResponses(m) {
+		if !SupportsAgentInference(m) {
 			continue
 		}
 		efforts := []map[string]string{}

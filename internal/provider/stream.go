@@ -29,7 +29,7 @@ func (c *Engine) StreamWithTools(ctx context.Context, request Request, onDelta f
 }
 
 // StreamWithEvents reports only provider-returned visible text and reasoning.
-// Opaque signatures and encrypted reasoning stay in ProviderData, never events.
+// Opaque signatures and encrypted reasoning stay in native replay data, never events.
 func (c *Engine) StreamWithEvents(ctx context.Context, request Request, onEvent func(StreamEvent)) (completion Completion, streamErr error) {
 	if preparer, ok := c.backend.(RequestPreparer); ok {
 		prepared, err := preparer.PrepareRequest(request)
@@ -69,7 +69,8 @@ func (c *Engine) StreamWithEvents(ctx context.Context, request Request, onEvent 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return Completion{}, ResponseError(resp)
 	}
-	parser := streamParser{onEvent: onEvent, started: started, calls: make(map[int]*ToolCall), blocks: make(map[int]map[string]any), protocol: model.Endpoint}
+	parser := streamParser{onEvent: onEvent, started: started, calls: make(map[int]*ToolCall), blocks: make(map[int]map[string]any), protocol: model.Endpoint,
+		interactions: interactionOutput{model: request.Model}}
 	if strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		if readErr != nil {
@@ -79,10 +80,15 @@ func (c *Engine) StreamWithEvents(ctx context.Context, request Request, onEvent 
 	} else {
 		err = sse.Read(resp.Body, 16<<20, func(event, data string) error {
 			if data == "[DONE]" {
-				parser.done = true
+				// Interactions requires its typed terminal event with status and usage.
+				if model.Endpoint != InteractionsEndpoint {
+					parser.done = true
+				}
 				return errStreamDone
 			}
 			switch model.Endpoint {
+			case InteractionsEndpoint:
+				return parser.interactionEvent(event, []byte(data))
 			case "/responses":
 				return parser.responses(event, []byte(data))
 			case "/v1/messages":
@@ -107,8 +113,7 @@ func (c *Engine) StreamWithEvents(ctx context.Context, request Request, onEvent 
 	}
 	if err == nil {
 		for _, call := range result.ToolCalls {
-			var args map[string]any
-			if call.ID == "" || call.Name == "" || json.Unmarshal([]byte(call.Arguments), &args) != nil || args == nil {
+			if call.ID == "" || call.Name == "" || !validToolArguments([]byte(call.Arguments)) {
 				result.Replay = nil
 				return result, errors.New("Copilot returned an incomplete or invalid tool call")
 			}
@@ -138,6 +143,12 @@ type streamParser struct {
 	blockJSON        map[int]string
 	replayInvalid    bool
 	nativeError      error
+	interactions     interactionOutput
+}
+
+func validToolArguments(raw []byte) bool {
+	var args map[string]json.RawMessage
+	return json.Unmarshal(raw, &args) == nil && args != nil
 }
 
 func (p *streamParser) text(delta string) {
@@ -478,6 +489,9 @@ func (p *streamParser) anthropic(event string, data []byte) error {
 
 // Some proxies return a normal completion despite stream:true.
 func (p *streamParser) single(endpoint string, data []byte) error {
+	if endpoint == InteractionsEndpoint {
+		return p.interactionSingle(data)
+	}
 	var result struct {
 		Error   json.RawMessage `json:"error"`
 		Usage   *wireUsage      `json:"usage"`

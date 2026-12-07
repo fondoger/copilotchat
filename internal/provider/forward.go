@@ -20,7 +20,12 @@ type RawRequest struct {
 	Body                     []byte
 	Header                   http.Header
 	AgentInitiated, Vision   bool
+	Stream                   bool
 }
+
+// InteractionsEndpoint is the Copilot upstream path for Gemini Interactions.
+// The gateway exposes Messages and Responses as client protocols.
+const InteractionsEndpoint = "/interactions"
 
 func InferencePath(path string) bool {
 	return path == "/v1/messages" || path == "/v1/messages/count_tokens" || path == "/responses" || path == "/responses/compact" || path == "/responses/input_tokens" || path == "/chat/completions"

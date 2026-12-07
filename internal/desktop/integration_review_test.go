@@ -88,6 +88,7 @@ func TestThinkingOptionsStayWithinProtocolBudgets(t *testing.T) {
 	}{
 		{"catalog-efforts", provider.Model{ID: "doubao-web", Endpoint: "/chat/completions", ThinkingEfforts: []string{"low"}}, []string{"default", "low"}},
 		{"responses", provider.Model{Endpoint: "/responses", MaxThinkingBudget: 8192}, []string{"default"}},
+		{"interactions", provider.Model{Endpoint: provider.InteractionsEndpoint, ThinkingEfforts: []string{"low", "medium", "high", "xhigh"}, MaxThinkingBudget: 8192}, []string{"default", "low", "medium", "high", "xhigh"}},
 		{"adaptive-without-efforts", provider.Model{Endpoint: "/v1/messages", AdaptiveThinking: true, MaxThinkingBudget: 8192}, []string{"default"}},
 		{"adaptive", provider.Model{Endpoint: "/v1/messages", AdaptiveThinking: true, ThinkingEfforts: []string{"medium", "max"}}, []string{"default", "medium", "max"}},
 		{"anthropic-bounds", provider.Model{Endpoint: "/v1/messages", MinThinkingBudget: 128, MaxThinkingBudget: 4096, MaxOutputTokens: 4096}, []string{"default", "budget:1024", "budget:2048", "budget:4095"}},

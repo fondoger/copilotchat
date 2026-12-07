@@ -22,6 +22,9 @@ func RequestBody(request Request, model Model) (map[string]any, bool, error) {
 	if request.NativeSearch && !SupportsNativeSearch(model) {
 		return nil, false, fmt.Errorf("%s does not support native web search", model.Name)
 	}
+	if model.Endpoint == InteractionsEndpoint {
+		return interactionRequest(body, request, model)
+	}
 	var messages []any
 	var systems []any
 	vision := false
@@ -188,32 +191,11 @@ func RequestBody(request Request, model Model) (map[string]any, bool, error) {
 		}
 		body["max_tokens"] = maxTokens
 	}
-	if len(request.Tools) > 0 {
-		if model.ToolsKnown && !model.Tools {
-			return nil, false, fmt.Errorf("%s does not support tool calls", model.Name)
-		}
-		tools := make([]any, 0, len(request.Tools))
-		// MCP servers may enumerate the same definitions in a different order.
-		// Canonical ordering keeps the tool prefix stable without mutating callers.
-		ordered := append([]Tool(nil), request.Tools...)
-		sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].Name < ordered[j].Name })
-		for _, tool := range ordered {
-			if tool.Name == "" {
-				return nil, false, errors.New("tool name is missing")
-			}
-			schema := tool.InputSchema
-			if schema == nil {
-				schema = map[string]any{"type": "object", "properties": map[string]any{}}
-			}
-			switch model.Endpoint {
-			case "/responses":
-				tools = append(tools, map[string]any{"type": "function", "name": tool.Name, "description": tool.Description, "parameters": schema, "strict": false})
-			case "/v1/messages":
-				tools = append(tools, map[string]any{"name": tool.Name, "description": tool.Description, "input_schema": schema})
-			default:
-				tools = append(tools, map[string]any{"type": "function", "function": map[string]any{"name": tool.Name, "description": tool.Description, "parameters": schema}})
-			}
-		}
+	tools, err := requestTools(request.Tools, model)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(tools) > 0 {
 		body["tools"] = tools
 	}
 	if request.NativeSearch {
@@ -239,9 +221,52 @@ func RequestBody(request Request, model Model) (map[string]any, bool, error) {
 	return body, vision, nil
 }
 
+func requestTools(definitions []Tool, model Model) ([]any, error) {
+	if len(definitions) == 0 {
+		return nil, nil
+	}
+	if model.ToolsKnown && !model.Tools {
+		return nil, fmt.Errorf("%s does not support tool calls", model.Name)
+	}
+	tools := make([]any, 0, len(definitions))
+	// MCP servers may enumerate the same definitions in a different order.
+	// Canonical ordering keeps the tool prefix stable without mutating callers.
+	ordered := append([]Tool(nil), definitions...)
+	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].Name < ordered[j].Name })
+	for _, tool := range ordered {
+		if tool.Name == "" {
+			return nil, errors.New("tool name is missing")
+		}
+		schema := tool.InputSchema
+		if schema == nil {
+			schema = map[string]any{"type": "object", "properties": map[string]any{}}
+		}
+		function := map[string]any{"type": "function", "name": tool.Name, "description": tool.Description, "parameters": schema}
+		switch model.Endpoint {
+		case InteractionsEndpoint:
+			tools = append(tools, function)
+		case "/responses":
+			function["strict"] = false
+			tools = append(tools, function)
+		case "/v1/messages":
+			tools = append(tools, map[string]any{"name": tool.Name, "description": tool.Description, "input_schema": schema})
+		default:
+			delete(function, "type")
+			tools = append(tools, map[string]any{"type": "function", "function": function})
+		}
+	}
+	return tools, nil
+}
+
 func applyThinking(body map[string]any, request Request, model Model) error {
 	if request.ReasoningEffort != "" && request.ThinkingBudgetTokens != 0 {
 		return errors.New("choose a reasoning effort or a thinking budget, not both")
+	}
+	if model.Endpoint == InteractionsEndpoint {
+		if request.ThinkingBudgetTokens != 0 {
+			return errors.New("the Interactions endpoint does not support an explicit thinking budget")
+		}
+		body["generation_config"] = map[string]any{"thinking_summaries": "auto"}
 	}
 	if effort := request.ReasoningEffort; effort != "" {
 		advertised := false
@@ -252,6 +277,8 @@ func applyThinking(body map[string]any, request Request, model Model) error {
 			return fmt.Errorf("%s does not advertise reasoning effort %q", model.Name, effort)
 		}
 		switch model.Endpoint {
+		case InteractionsEndpoint:
+			body["generation_config"].(map[string]any)["thinking_level"] = effort
 		case "/responses":
 			body["reasoning"] = map[string]any{"effort": effort, "summary": "auto"}
 		case "/v1/messages":

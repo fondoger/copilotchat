@@ -184,6 +184,8 @@ func (p *streamParser) replay() *Replay {
 	}
 	replay := &Replay{Protocol: p.protocol}
 	switch p.protocol {
+	case InteractionsEndpoint:
+		return p.interactions.replay()
 	case "/v1/messages":
 		for expected, index := range sortedIndices(p.blocks) {
 			if index != expected || !p.closedBlocks[index] {

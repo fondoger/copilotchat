@@ -16,7 +16,6 @@ type responsesBridge struct {
 	custom          map[string]bool
 	pendingSearches map[string]bool
 	tools           *toolSearchContext
-	trampoline      *chatToolTrampoline
 }
 
 func updatePendingSearches(pending map[string]bool, block object) error {
@@ -247,7 +246,7 @@ func responsesToMessages(body []byte, model provider.Model) ([]byte, bool, *resp
 			search = true
 		case "function", "custom":
 			var converted object
-			name, converted, err = mapResponsesFunctionOrCustomTool(tool, model, bridge, "input_schema", false)
+			name, converted, err = mapResponsesFunctionOrCustomTool(tool, model, bridge, "input_schema")
 			if err != nil {
 				return fail(err)
 			}

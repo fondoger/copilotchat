@@ -535,24 +535,20 @@ func TestMessagesTranslationStripsAnthropicBillingHeader(t *testing.T) {
 		}`, hash))
 	}
 
-	chatModel := provider.Model{ID: "gemini-4-neon", Endpoint: "/chat/completions"}
-	chatA, _, _, err := messagesToChatRequest(reqWithHeader("5a7"), chatModel)
+	interactionsModel := provider.Model{ID: "gemini-4-neon", Endpoint: provider.InteractionsEndpoint}
+	first, _, _, err := messagesToInteractionsRequest(reqWithHeader("5a7"), interactionsModel)
 	if err != nil {
 		t.Fatal(err)
 	}
-	chatB, _, _, err := messagesToChatRequest(reqWithHeader("137"), chatModel)
+	followup, _, _, err := messagesToInteractionsRequest(reqWithHeader("137"), interactionsModel)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(chatA) != string(chatB) {
-		t.Fatalf("different billing header hashes changed translated chat payload:\nA: %s\nB: %s", chatA, chatB)
+	if string(first) != string(followup) || strings.Contains(string(first), "x-anthropic-billing-header") {
+		t.Fatalf("billing metadata changed the Interactions payload:\nA: %s\nB: %s", first, followup)
 	}
-	if strings.Contains(string(chatA), "x-anthropic-billing-header") {
-		t.Fatalf("billing header leaked into chat completions request: %s", chatA)
-	}
-	chatMsgs := array(parsed(t, string(chatA))["messages"])
-	if len(chatMsgs) != 2 || text(obj(chatMsgs[0])["role"]) != "system" || text(obj(chatMsgs[0])["content"]) != "You are a Claude agent.\n\nFollow instructions." {
-		t.Fatalf("unexpected chat system message: %s", chatA)
+	if got := text(parsed(t, string(first))["system_instruction"]); got != "You are a Claude agent.\n\nFollow instructions." {
+		t.Fatalf("unexpected Interactions system instruction %q", got)
 	}
 
 	responsesModel := provider.Model{ID: "gpt-6.1-sol", Endpoint: "/responses"}
@@ -592,12 +588,12 @@ func TestMessagesTranslationStripsAnthropicBillingHeader(t *testing.T) {
 		"string billing only": `{"model":"m","system":"x-anthropic-billing-header: cc_version=2.1.332.5a7;","messages":[{"role":"user","content":"hi"}]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			outChat, _, _, err := messagesToChatRequest([]byte(body), chatModel)
+			outInteractions, _, _, err := messagesToInteractionsRequest([]byte(body), interactionsModel)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if msgs := array(parsed(t, string(outChat))["messages"]); len(msgs) != 1 || text(obj(msgs[0])["role"]) != "user" {
-				t.Fatalf("expected only user message in chat request, got: %s", outChat)
+			if fields := parsed(t, string(outInteractions)); text(fields["system_instruction"]) != "" || len(array(fields["input"])) != 1 {
+				t.Fatalf("expected only user input in Interactions request, got: %s", outInteractions)
 			}
 			outResp, _, err := messagesToResponses([]byte(body), responsesModel)
 			if err != nil {
@@ -610,7 +606,7 @@ func TestMessagesTranslationStripsAnthropicBillingHeader(t *testing.T) {
 	}
 
 	multiline := `{"model":"m","system":[{"type":"text","text":"x-anthropic-billing-header: example\nKeep real instructions."}],"messages":[{"role":"user","content":"hi"}]}`
-	outMulti, _, _, err := messagesToChatRequest([]byte(multiline), chatModel)
+	outMulti, _, _, err := messagesToInteractionsRequest([]byte(multiline), interactionsModel)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -640,4 +636,3 @@ func TestMessagesTranslationStripsAnthropicBillingHeader(t *testing.T) {
 		t.Fatalf("native /v1/messages pass-through must keep billing header: status=%d body=%s", res.StatusCode, forwarded)
 	}
 }
-

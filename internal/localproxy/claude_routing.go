@@ -90,7 +90,7 @@ func isDesktopSubagentRequest(header http.Header, body []byte) bool {
 }
 
 func compatibleProtocol(model Model, endpoint, protocol string) bool {
-	return supports(model.Model, protocol) || (protocol == "/v1/messages" && supportsMessages(model.Model)) || (endpoint == "/responses" && supportsResponses(model.Model))
+	return supports(model.Model, protocol) || ((protocol == "/v1/messages" || endpoint == "/responses") && SupportsAgentInference(model.Model))
 }
 
 // The caller holds s.mu while resolving the current profile and account.

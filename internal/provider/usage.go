@@ -61,3 +61,35 @@ func (p *streamParser) usage(update *wireUsage, endpoint string) {
 	}
 	usage.Available = usage.InputAvailable || usage.OutputAvailable || usage.CachedInputAvailable
 }
+
+type interactionUsage struct {
+	Input   *int `json:"total_input_tokens"`
+	Cached  *int `json:"total_cached_tokens"`
+	Output  *int `json:"total_output_tokens"`
+	Thought *int `json:"total_thought_tokens"`
+}
+
+func (p *streamParser) interactionsUsage(update *interactionUsage) {
+	if update == nil {
+		return
+	}
+	nonnegative := func(value *int) (int, bool) {
+		if value != nil && *value >= 0 {
+			return *value, true
+		}
+		return 0, false
+	}
+	usage := Usage{}
+	usage.InputTokens, usage.InputAvailable = nonnegative(update.Input)
+	usage.CachedInputTokens, usage.CachedInputAvailable = nonnegative(update.Cached)
+	// Copilot omits total_cached_tokens on a cache miss. Input already includes cache reads.
+	if update.Cached == nil && usage.InputAvailable {
+		usage.CachedInputAvailable = true
+	}
+	output, hasOutput := nonnegative(update.Output)
+	thought, hasThought := nonnegative(update.Thought)
+	usage.OutputTokens = output + thought
+	usage.OutputAvailable = hasOutput || hasThought
+	usage.Available = usage.InputAvailable || usage.OutputAvailable || usage.CachedInputAvailable
+	p.completion.Usage = usage
+}

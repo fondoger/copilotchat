@@ -1,11 +1,10 @@
 # GitHub Copilot `/interactions` 端点协议调研与实测
 
-实测日期：2026-12-07。测试上游：`https://api.enterprise.githubcopilot.com`，客户端对比版本：`GitHub Copilot CLI 1.0.122-1`。
+实测日期：2026-12-07。测试上游：`https://api.enterprise.githubcopilot.com`。
 
 ## 结论
 
-- GitHub Copilot `/models` 已对 `gemini-4-neon` 声明 `supported_endpoints: ["/chat/completions", "/interactions"]`，目前全目录仅该模型开放 `/interactions`。
-- GitHub Copilot CLI `1.0.122-1` 在默认与 `--experimental` 模式下访问上游 `gemini-4-neon` 时仍走 `/chat/completions`；环境变量仅在 BYOK（`COPILOT_PROVIDER_TYPE=google`）中提及 Google 原生 Interactions API。
+- 实测目录中，`gemini-4-neon` 是唯一声明支持 `/interactions` 的模型。
 - 上游 `POST /interactions` 实现 Google Stateless Interactions API，仅接受同步无状态请求（`store: false` 或省略 `store`），以扁平 `input[]` 步骤数组表示历史，流式输出 `step.*` SSE 事件并以 `interaction.completed` 收尾。
 - 该端点支持 `thinking_summaries: "auto"` 返回思维摘要（`thought_summary`），并对多轮工具调用强制校验 `thought` 签名：缺签会在 SSE 流内返回 `event: error`，跨模型回放需插入 `skip_thought_signature_validator`。
 - 多轮共享对话前缀时自动命中隐式缓存（实测命中 `34,696 / 36,778` token）；`usage.total_input_tokens` 包含缓存 token，`total_output_tokens` 不包含思维 token。
@@ -14,14 +13,13 @@
 
 ## 一、模型发现与支持范围
 
-`GET /models` 返回的 `gemini-4-neon` 关键元数据：
+`GET /models` 返回的 `gemini-4-neon` 关键元数据（节选）：
 
 ```json
 {
   "id": "gemini-4-neon",
   "name": "Gemini 4 Neon",
   "vendor": "Google",
-  "supported_endpoints": ["/chat/completions", "/interactions"],
   "billing": {
     "token_prices": {
       "batch_size": 1000000,
@@ -301,12 +299,13 @@ data: [DONE]
 
 结合当前仓库结构（`internal/provider` 与 `internal/localproxy`）以及 Pi（PR `earendil-works/pi#12614`）的 `StepConverter` 实践，接入 `/interactions` 需覆盖以下映射点：
 
-1. **端点选择**：按 `/models` 返回的 `supported_endpoints` 判断是否支持 `/interactions`。`gemini-4-neon` 同时声明 `/chat/completions` 与 `/interactions`，优先走 `/interactions` 可获得 `thought_summary` 流式思维摘要、对象形态 `allowed_tools` 精确工具约束与显式缺签报错。
+1. **端点选择**：按 `/models` 返回的 `supported_endpoints` 判断是否支持 `/interactions`。Copilot Chat 对 `gemini-4-neon` 使用 `/interactions`，原生聊天、Messages 和 Responses 共用此上游端点。
 2. **Anthropic `/v1/messages` ↔ `/interactions` 映射**：
    - `system` → `system_instruction`；
    - `messages` 扁平化为 `input[]`：`user` → `user_input`，`assistant` 的 `thinking` → `thought`、`text` → `model_output`、`tool_use` → `function_call`，`tool_result` → `function_result`；
-   - `thinking.signature` 存入带协议前缀的 `thought_signature`（与 `internal/localproxy/messages_request.go` 现有 `copilotchat-responses:` 做法一致）；回放时仅当同模型前缀匹配才还原真实签名，遇到无原生签名的 `tool_use` 轮次自动补发 `{"type":"thought","signature":"skip_thought_signature_validator"}`；
+   - 网关将 `thought.signature` 封装到 `thinking.signature`。上游模型和工具路由一致时回放原签名；缺少可用签名的工具轮次使用 `skip_thought_signature_validator`。
    - `output_config.effort` / `thinking` 映射至 `generation_config.thinking_level` 并钳位至 `model.ThinkingEfforts`（`low` / `medium` / `high` / `xhigh`），固定附带 `thinking_summaries: "auto"`；
    - `tool_choice: {type:"tool", name:"X"}` 直接映射为 `{"allowed_tools":{"mode":"any","tools":["X"]}}`；
    - SSE 状态机按 `index` 维护 `thought` → `thinking`、`model_output` → `text`、`function_call` → `tool_use` 块，并在 `interaction.completed` 时将 `total_input_tokens - total_cached_tokens` 映射为 Anthropic `input_tokens`、`total_cached_tokens` 映射为 `cache_read_input_tokens`、`total_output_tokens + total_thought_tokens` 映射为 `output_tokens`。
-3. **流内错误兜底**：HTTP 200 后首个实质步骤到来前可能收到 `event: error`，需在首块发射前识别并按上游错误透出，避免将空响应误判为正常结束。
+3. **OpenAI `/responses` ↔ `/interactions` 映射**：保留函数调用与结果的 `call_id`，将 `reasoning.encrypted_content` 用作模型签名的回放载体。`requires_action` 以带工具调用的 `response.completed` 结束；达到输出上限时发出 `response.incomplete`。输出用量包含思维 token，并在 `output_tokens_details.reasoning_tokens` 中单列。
+4. **流内错误兜底**：HTTP 200 后首个实质步骤到来前可能收到 `event: error`，需在首块发射前识别并按上游错误透出，避免将空响应误判为正常结束。

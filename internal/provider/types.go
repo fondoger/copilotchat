@@ -81,6 +81,7 @@ type Message struct {
 	Attachments     []Attachment      `json:"attachments,omitempty"`
 	ToolCalls       []ToolCall        `json:"tool_calls,omitempty"`
 	ToolCallID      string            `json:"tool_call_id,omitempty"`
+	ToolResultError bool              `json:"tool_result_error,omitempty"`
 	Reasoning       string            `json:"reasoning,omitempty"`
 	ReasoningOpaque string            `json:"reasoning_opaque,omitempty"`
 	ProviderData    []json.RawMessage `json:"provider_data,omitempty"`
@@ -131,6 +132,7 @@ type StreamEvent struct {
 // Unlike ProviderData (legacy reasoning only), it replaces normalized history.
 type Replay struct {
 	Protocol string            `json:"protocol"`
+	Model    string            `json:"model,omitempty"` // Set when native replay is bound to a model.
 	Blocks   []json.RawMessage `json:"blocks"`
 }
 

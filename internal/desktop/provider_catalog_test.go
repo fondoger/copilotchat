@@ -1,8 +1,10 @@
 package desktop
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -58,6 +60,28 @@ func TestCachedModelsAvailableImmediatelyAfterRestartAndRefreshStillDue(t *testi
 	r.modelsBusy = true
 	if len(a.providerModels(store.DefaultProviderID)) != 1 || providerCatalogRefreshDue(*a.provider(store.DefaultProviderID), r, time.Now()) {
 		t.Fatal("background refresh hid models or allowed a duplicate request")
+	}
+}
+
+func TestPreInteractionsGitHubCatalogRequiresRefresh(t *testing.T) {
+	first := cachedProviderApp(t)
+	id := store.DefaultProviderID
+	catalog, err := first.storage.LoadProviderCatalog(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog.Binding = fmt.Sprintf("github:%x", sha256.Sum256([]byte("saved-token")))
+	if err := first.storage.SaveProviderCatalog(catalog); err != nil {
+		t.Fatal(err)
+	}
+	state, err := first.storage.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := &app{state: state, storage: first.storage, providerSecrets: first.providerSecrets}
+	second.loadProviders()
+	if len(second.providerModels(id)) != 0 || !providerCatalogRefreshDue(*second.provider(id), second.providers[id], time.Now()) {
+		t.Fatal("pre-upgrade catalog was used before live discovery")
 	}
 }
 

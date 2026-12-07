@@ -261,8 +261,7 @@ func writeMessageJSON(w http.ResponseWriter, response object, model string, stre
 }
 
 func readResponseEvents(r io.Reader, event func(object) error) error {
-	_, err := readSSEObjects(r, "Responses", false, event)
-	return err
+	return readSSEObjects(r, "Responses", event)
 }
 
 type messageBlock struct {

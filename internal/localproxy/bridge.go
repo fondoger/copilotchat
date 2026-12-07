@@ -40,15 +40,6 @@ func decodeObject(data []byte) (object, error) {
 	return o, err
 }
 
-func orderedInts[V any](m map[int]V) []int {
-	keys := make([]int, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	return keys
-}
-
 const envelopeZlib = "z1:"
 
 // encodeZlibEnvelope encodes a JSON object with optional Huffman zlib compression
@@ -281,20 +272,9 @@ func (e *responsesEmitter) emitOutputItem(outIdx int, item object) error {
 	}
 }
 
-var errSSEDone = errors.New("sse done")
-
-func readSSEObjects(r io.Reader, label string, stopOnDone bool, onEvent func(object) error) (bool, error) {
-	done := false
+func readSSEObjects(r io.Reader, label string, onEvent func(object) error) error {
 	err := eventsse.Read(r, MaxBody, func(_, payload string) error {
-		trimmed := strings.TrimSpace(payload)
-		if trimmed == "" {
-			return nil
-		}
-		if trimmed == "[DONE]" {
-			if stopOnDone {
-				done = true
-				return errSSEDone
-			}
+		if trimmed := strings.TrimSpace(payload); trimmed == "" || trimmed == "[DONE]" {
 			return nil
 		}
 		item, err := decodeObject([]byte(payload))
@@ -303,13 +283,10 @@ func readSSEObjects(r io.Reader, label string, stopOnDone bool, onEvent func(obj
 		}
 		return onEvent(item)
 	})
-	if errors.Is(err, errSSEDone) {
-		return true, nil
-	}
 	if errors.Is(err, eventsse.ErrTooLarge) {
-		return false, fmt.Errorf("%s SSE event exceeds 32 MiB", label)
+		return fmt.Errorf("%s SSE event exceeds 32 MiB", label)
 	}
-	return done, err
+	return err
 }
 
 func responseSnapshot(id, model, status string) object {
@@ -351,195 +328,6 @@ func anthropicBlockDelta(blockKind, value string) object {
 		field, deltaType = "partial_json", "input_json_delta"
 	}
 	return object{"type": deltaType, field: value}
-}
-
-type chatBridgeStream interface {
-	chunk(object) error
-	endedUnexpectedly(done bool) bool
-	finish() error
-	fail(error)
-}
-
-func writeChatBridgeResponse(
-	w http.ResponseWriter,
-	response *http.Response,
-	stream bool,
-	writeErr func(http.ResponseWriter, int, string),
-	newStream func() chatBridgeStream,
-	writeComplete func(completion object, stream bool),
-) {
-	w.Header().Set("Cache-Control", "no-store")
-	if response.StatusCode >= 400 {
-		writeErr(w, response.StatusCode, readUpstreamError(response, "Chat Completions"))
-		return
-	}
-	if isEventStream(response) {
-		if stream {
-			s := newStream()
-			done, err := readChatEvents(response.Body, s.chunk)
-			if err != nil {
-				s.fail(err)
-				return
-			}
-			if s.endedUnexpectedly(done) {
-				s.fail(errors.New("Chat Completions stream ended unexpectedly"))
-				return
-			}
-			if err := s.finish(); err != nil {
-				s.fail(err)
-			}
-			return
-		}
-		acc := newChatAccumulator()
-		done, err := readChatEvents(response.Body, acc.chunk)
-		if err != nil {
-			writeErr(w, 502, err.Error())
-			return
-		}
-		if !acc.seenChunk || (!done && acc.finishReason == "") {
-			writeErr(w, 502, "Chat Completions stream ended unexpectedly")
-			return
-		}
-		writeComplete(acc.completion(), false)
-		return
-	}
-	parsed, errMsg := readUpstreamJSON(response, "Chat Completions")
-	if errMsg != "" {
-		writeErr(w, 502, errMsg)
-		return
-	}
-	writeComplete(parsed, stream)
-}
-
-type chatChunk struct {
-	id           string
-	usage        object
-	finishReason string
-	delta        object
-}
-
-func parseChatChunk(c object) (chatChunk, error) {
-	if err := chatStreamError(c); err != nil {
-		return chatChunk{}, err
-	}
-	out := chatChunk{id: text(c["id"])}
-	if u := obj(c["usage"]); len(u) > 0 {
-		out.usage = u
-	}
-	if choices := array(c["choices"]); len(choices) > 0 {
-		choice := obj(choices[0])
-		out.finishReason = text(choice["finish_reason"])
-		out.delta = obj(choice["delta"])
-	}
-	return out, nil
-}
-
-func chatUsageCounts(u object) (prompt, cached, output int) {
-	prompt = max(0, number(u["prompt_tokens"]))
-	cached = min(max(0, number(obj(u["prompt_tokens_details"])["cached_tokens"])), prompt)
-	output = max(0, number(u["completion_tokens"]))
-	return prompt, cached, output
-}
-
-func buildChatAssistantMessage(texts []string, toolCalls []any, opaque, rtext string) object {
-	msg := object{"role": "assistant"}
-	if len(texts) > 0 {
-		msg["content"] = strings.Join(texts, "\n\n")
-	} else if len(toolCalls) > 0 {
-		msg["content"] = nil
-	} else {
-		msg["content"] = ""
-	}
-	if len(toolCalls) > 0 {
-		msg["tool_calls"] = toolCalls
-	}
-	if opaque != "" {
-		msg["reasoning_opaque"] = opaque
-	}
-	if rtext != "" {
-		msg["reasoning_text"] = rtext
-	}
-	return msg
-}
-
-type chatStreamMeta struct {
-	id              string
-	seenChunk       bool
-	finishReason    string
-	usage           object
-	reasoningText   strings.Builder
-	reasoningOpaque string
-}
-
-func (m *chatStreamMeta) applyChunk(c object) (object, error) {
-	ch, err := parseChatChunk(c)
-	if err != nil {
-		return nil, err
-	}
-	m.seenChunk = true
-	if ch.id != "" && m.id == "" {
-		m.id = ch.id
-	}
-	if ch.usage != nil {
-		m.usage = ch.usage
-	}
-	if ch.finishReason != "" {
-		m.finishReason = ch.finishReason
-	}
-	if ch.delta != nil {
-		if opaque := text(ch.delta["reasoning_opaque"]); opaque != "" {
-			m.reasoningOpaque = opaque
-		}
-		if rtext := text(ch.delta["reasoning_text"]); rtext != "" {
-			m.reasoningText.WriteString(rtext)
-		}
-	}
-	return ch.delta, nil
-}
-
-func (m *chatStreamMeta) endedUnexpectedly(done bool) bool {
-	return !m.seenChunk || (!done && m.finishReason == "")
-}
-
-func applyChatToolDelta(tc object, id, name *string, args *strings.Builder, lockIdentity bool) string {
-	if !lockIdentity {
-		if v := text(tc["id"]); v != "" {
-			*id = v
-		}
-	}
-	fn := obj(tc["function"])
-	if fn == nil {
-		return ""
-	}
-	if !lockIdentity {
-		if v := text(fn["name"]); v != "" {
-			*name += v
-		}
-	}
-	deltaArgs := text(fn["arguments"])
-	if deltaArgs != "" {
-		args.WriteString(deltaArgs)
-	}
-	return deltaArgs
-}
-
-func extractChatChoice(completion object, model, upstreamModel string) (msg object, finishReason, resolvedUpstream string, err error) {
-	if err := chatStreamError(completion); err != nil {
-		return nil, "", "", err
-	}
-	choices := array(completion["choices"])
-	if len(choices) == 0 {
-		return nil, "", "", errors.New("Chat Completions reply has no choices")
-	}
-	choice := obj(choices[0])
-	msg = obj(choice["message"])
-	if msg == nil {
-		return nil, "", "", errors.New("Chat Completions choice has no message")
-	}
-	if upstreamModel == "" {
-		upstreamModel = model
-	}
-	return msg, text(choice["finish_reason"]), upstreamModel, nil
 }
 
 const anthropicBillingHeaderPrefix = "x-anthropic-billing-header:"
@@ -700,15 +488,13 @@ func responsesInputArray(src object) ([]any, error) {
 	return nil, errors.New("input must be text or an array")
 }
 
-func mapResponsesFunctionOrCustomTool(tool object, model provider.Model, bridge *responsesBridge, schemaKey string, normalizeSchema bool) (string, object, error) {
+func mapResponsesFunctionOrCustomTool(tool object, model provider.Model, bridge *responsesBridge, schemaKey string) (string, object, error) {
 	kind, name := text(tool["type"]), text(tool["name"])
 	if name == "" {
 		return "", nil, errors.New("tool needs a name")
 	}
 	out := object{"name": name}
-	if desc := text(tool["description"]); desc != "" || !normalizeSchema {
-		out["description"] = desc
-	}
+	out["description"] = text(tool["description"])
 	if tool["strict"] == true {
 		if !model.StructuredOutputs {
 			return "", nil, errors.New("model does not advertise strict tool schemas")
@@ -719,11 +505,7 @@ func mapResponsesFunctionOrCustomTool(tool object, model provider.Model, bridge 
 		if obj(tool["parameters"]) == nil {
 			return "", nil, errors.New("function parameters must be a JSON schema object")
 		}
-		if normalizeSchema {
-			out[schemaKey] = normalizeChatToolSchema(tool["parameters"])
-		} else {
-			out[schemaKey] = tool["parameters"]
-		}
+		out[schemaKey] = tool["parameters"]
 	} else {
 		bridge.custom[name] = true
 		schema, desc, err := customToolSchemaAndDescription(tool)
@@ -731,9 +513,7 @@ func mapResponsesFunctionOrCustomTool(tool object, model provider.Model, bridge 
 			return "", nil, err
 		}
 		out[schemaKey] = schema
-		if desc != "" || !normalizeSchema {
-			out["description"] = desc
-		}
+		out["description"] = desc
 	}
 	return name, out, nil
 }
@@ -782,7 +562,7 @@ func extractToolAddition(block object, bridge string) (object, error) {
 	return definition, nil
 }
 
-func validateMessagesFunctionTool(tool object, model provider.Model, bridge string) (name string, strict bool, err error) {
+func validateMessagesFunctionTool(tool object, allowStrict bool, bridge string) (name string, strict bool, err error) {
 	if kind := text(tool["type"]); kind != "" && kind != "custom" {
 		return "", false, fmt.Errorf("server tool %q is not supported by the %s; use client-side tools", kind, bridge)
 	}
@@ -797,7 +577,7 @@ func validateMessagesFunctionTool(tool object, model provider.Model, bridge stri
 			return "", false, errors.New("tool strict must be a boolean")
 		}
 	}
-	if strict && !model.StructuredOutputs {
+	if strict && !allowStrict {
 		return "", false, errors.New("model does not advertise strict tool schemas")
 	}
 	return name, strict, nil

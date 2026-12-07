@@ -38,17 +38,10 @@ type Options struct {
 func Compatible(model provider.Model, agent string) bool {
 	switch agent {
 	case ClaudeCode, ClaudeDesktop, Codex:
-		return hasEndpoint(model, "/v1/messages") || hasEndpoint(model, "/responses") || hasEndpoint(model, "/chat/completions")
+		return localproxy.SupportsAgentInference(model)
 	default:
 		return false
 	}
-}
-
-func hasEndpoint(model provider.Model, endpoint string) bool {
-	if len(model.Endpoints) > 0 {
-		return slices.Contains(model.Endpoints, endpoint)
-	}
-	return model.Endpoint == endpoint
 }
 
 func Generate(o Options) (string, error) {
