@@ -148,7 +148,7 @@ func TestInteractionsResponsesDiscoveryAndSignedReplay(t *testing.T) {
 	searchJSON, _ := json.Marshal(search)
 	body := `{"input":[` + user + `,
 		{"type":"reasoning","encrypted_content":"SIGNATURE","summary":[{"type":"summary_text","text":"searching"}]},` + string(searchJSON) + `,
-		{"type":"tool_search_output","execution":"client","call_id":"search_opaque","status":"completed","tools":[{"type":"namespace","name":"work","tools":[{"type":"custom","name":"patch","format":{"type":"text"}}]}]},
+		{"type":"tool_search_output","execution":"client","call_id":"search_opaque","status":"completed","tools":[{"type":"namespace","name":"work","tools":[{"type":"custom","name":"patch","format":{"type":"text"}},{"type":"function","name":"inspect","parameters":{"type":"object"}}]}]},
 		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Found it"}]},
 		{"type":"custom_tool_call","namespace":"work","name":"patch","call_id":"patch_opaque","input":"the patch"},
 		{"type":"custom_tool_call_output","call_id":"patch_opaque","output":[{"type":"input_image","image_url":"https://example.com/out.png"}]}],
@@ -187,6 +187,13 @@ func TestInteractionsResponsesDiscoveryAndSignedReplay(t *testing.T) {
 	patch, err := state.responsesCall("patch_new", text(call["name"]), "", obj(call["arguments"]))
 	if err != nil || patch["type"] != "custom_tool_call" || patch["namespace"] != "work" || patch["name"] != "patch" || patch["call_id"] != "patch_new" || patch["input"] != "the patch" {
 		t.Fatal(patch, err)
+	}
+	inspect := state.search.names[toolIdentity{namespace: "work", name: "inspect", kind: "function"}]
+	if !state.deferred.deferred[inspect] {
+		t.Fatal("inspect is not loaded")
+	}
+	if _, err := state.responsesCall("inspect_new", text(call["name"]), "", object{"name": inspect, "arguments": object{}}); err == nil || !strings.Contains(err.Error(), "outside tool_choice") {
+		t.Fatalf("another loaded tool must be rejected by the forced choice: %v", err)
 	}
 }
 

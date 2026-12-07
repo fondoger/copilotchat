@@ -131,6 +131,8 @@ func (b *interactionsStep) delta(delta object) error {
 	switch {
 	case b.kind == "model_output" && kind == "text":
 		b.value.WriteString(text(delta["text"]))
+	case b.kind == "model_output" && kind == "text_annotation_delta":
+		// The bridge forwards the text without citation metadata.
 	case b.kind == "thought" && kind == "thought_summary":
 		if content := obj(delta["content"]); text(content["type"]) == "text" {
 			b.value.WriteString(text(content["text"]))

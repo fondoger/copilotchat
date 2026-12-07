@@ -79,7 +79,10 @@ func (c *Client) LookupModel(ctx context.Context, id string) (provider.Model, er
 }
 
 func modelEndpoint(id string, advertised []string) string {
-	for _, preferred := range []string{provider.InteractionsEndpoint, "/v1/messages", "/responses", "/chat/completions"} {
+	if id == "gemini-4-neon" && slices.Contains(advertised, provider.InteractionsEndpoint) {
+		return provider.InteractionsEndpoint
+	}
+	for _, preferred := range []string{"/v1/messages", "/responses", provider.InteractionsEndpoint, "/chat/completions"} {
 		if slices.Contains(advertised, preferred) {
 			return preferred
 		}

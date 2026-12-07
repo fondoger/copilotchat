@@ -33,11 +33,10 @@ type deferredToolCallPayload struct {
 // and Codex tool_search / tool_search_output) so upstream implicit prefix
 // caching can reuse earlier turns.
 type deferredToolAdapter struct {
-	name       string            // Fixed top-level trampoline tool name.
-	direct     map[string]bool   // Top-level direct tool names (excluding the trampoline itself).
-	deferred   map[string]bool   // Deferred tools available via the trampoline in this request.
-	expanded   map[string]string // Deferred tool name -> last emitted inline spec JSON.
-	forcedTool string            // Non-empty when tool_choice targeted a deferred tool.
+	name     string            // Fixed top-level trampoline tool name.
+	direct   map[string]bool   // Top-level direct tool names (excluding the trampoline itself).
+	deferred map[string]bool   // Deferred tools available via the trampoline in this request.
+	expanded map[string]string // Deferred tool name -> last emitted inline spec JSON.
 }
 
 func newDeferredToolAdapter(direct map[string]bool) *deferredToolAdapter {
@@ -183,25 +182,14 @@ func (t *deferredToolAdapter) wrapArguments(targetName string, args any) (string
 	return string(encoded), nil
 }
 
-// unwrapCall decodes a trampoline call's arguments JSON into the real target
-// tool name and arguments object, preserving json.Number precision.
-func (t *deferredToolAdapter) unwrapCall(rawArgs string) (string, object, string, error) {
-	if strings.TrimSpace(rawArgs) == "" {
-		return "", nil, "", errors.New("deferred invocation call is missing arguments")
-	}
-	parsed, err := decodeObject([]byte(rawArgs))
-	if err != nil {
-		return "", nil, "", fmt.Errorf("deferred invocation arguments are invalid: %w", err)
-	}
+// unwrapCall extracts the target tool and its arguments from a decoded call.
+func (t *deferredToolAdapter) unwrapCall(parsed object) (string, object, error) {
 	targetName := strings.TrimSpace(text(parsed["name"]))
 	if targetName == "" {
-		return "", nil, "", errors.New("deferred invocation call is missing target name")
+		return "", nil, errors.New("deferred invocation call is missing target name")
 	}
-	if t != nil && targetName == t.name && !t.deferred[targetName] {
-		return "", nil, "", errors.New("deferred invocation cannot invoke itself")
-	}
-	if t != nil && t.forcedTool != "" && targetName != t.forcedTool {
-		return "", nil, "", fmt.Errorf("deferred invocation invoked %q instead of forced tool %q", targetName, t.forcedTool)
+	if targetName == t.name && !t.deferred[targetName] {
+		return "", nil, errors.New("deferred invocation cannot invoke itself")
 	}
 
 	var targetArgs object
@@ -217,12 +205,12 @@ func (t *deferredToolAdapter) unwrapCall(rawArgs string) (string, object, string
 			} else {
 				decoded, err := decodeObject([]byte(v))
 				if err != nil {
-					return "", nil, "", fmt.Errorf("deferred invocation arguments string is invalid JSON: %w", err)
+					return "", nil, fmt.Errorf("deferred invocation arguments string is invalid JSON: %w", err)
 				}
 				targetArgs = decoded
 			}
 		default:
-			return "", nil, "", errors.New("deferred invocation arguments must be a JSON object")
+			return "", nil, errors.New("deferred invocation arguments must be a JSON object")
 		}
 	} else if len(parsed) == 1 {
 		targetArgs = object{}
@@ -236,11 +224,7 @@ func (t *deferredToolAdapter) unwrapCall(rawArgs string) (string, object, string
 		}
 	}
 
-	encoded, err := json.Marshal(targetArgs)
-	if err != nil {
-		return "", nil, "", err
-	}
-	return targetName, targetArgs, string(encoded), nil
+	return targetName, targetArgs, nil
 }
 
 // isClientToolSearchDefinition matches Claude Code's client ToolSearch schema.

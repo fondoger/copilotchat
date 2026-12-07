@@ -13,6 +13,20 @@ import (
 	"github.com/fondoger/copilotchat/internal/provider"
 )
 
+func TestCopilotModelEndpointKeepsNativeProtocols(t *testing.T) {
+	for _, tc := range []struct {
+		model, native, want string
+	}{
+		{"claude-sonnet", "/v1/messages", "/v1/messages"},
+		{"gpt-5", "/responses", "/responses"},
+		{"gemini-4-neon", "/responses", provider.InteractionsEndpoint},
+	} {
+		if got := modelEndpoint(tc.model, []string{provider.InteractionsEndpoint, tc.native}); got != tc.want {
+			t.Errorf("%s: selected %s, want %s", tc.model, got, tc.want)
+		}
+	}
+}
+
 func TestCopilotInteractionsCatalogAndForward(t *testing.T) {
 	const modelID = "gemini-4-neon"
 	var advertised atomic.Bool

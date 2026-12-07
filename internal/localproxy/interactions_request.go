@@ -35,18 +35,12 @@ func (t *interactionsTools) restoreCall(name, rawArgs string, args object) (stri
 		args = object{}
 	}
 	if t != nil && t.deferred.isInvocation(name) {
-		if rawArgs == "" {
-			encoded, err := json.Marshal(args)
-			if err != nil {
-				return "", "", nil, err
-			}
-			rawArgs = string(encoded)
-		}
 		var err error
-		name, args, rawArgs, err = t.deferred.unwrapCall(rawArgs)
+		name, args, err = t.deferred.unwrapCall(args)
 		if err != nil {
 			return "", "", nil, err
 		}
+		rawArgs = ""
 		if !t.deferred.deferred[name] {
 			return "", "", nil, fmt.Errorf("Interactions invoked unavailable deferred tool %q", name)
 		}
@@ -266,7 +260,6 @@ func (t *interactionsTools) allowedChoice(names []string, mode string, direct ma
 	if t.deferred != nil && len(deferred) > 0 {
 		constraint := fmt.Sprintf("If you invoke %q, the permitted target tools are: %q.", t.deferred.name, deferred)
 		if len(names) == 1 && mode == "any" {
-			t.deferred.forcedTool = deferred[0]
 			constraint = t.deferred.forcedToolMessage(deferred[0])
 		}
 		appendInteractionsInstruction(dst, constraint)

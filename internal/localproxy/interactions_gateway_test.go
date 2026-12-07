@@ -39,7 +39,7 @@ data: {"event_type":"interaction.completed","interaction":{"id":"","status":"com
 	s := New("fixture-key")
 	t.Cleanup(s.Close)
 	s.Update(map[string]Target{"p1": {Client: client}}, map[string]Profile{"fixture": {ID: "fixture-id", Models: []Model{{
-		ProviderID: "p1", ID: publicID, Model: provider.Model{ID: "gemini-4-neon", Endpoint: provider.InteractionsEndpoint, Tools: true, Vision: true},
+		ProviderID: "p1", ID: publicID, Model: provider.Model{ID: "gemini-4-neon", Endpoints: []string{provider.InteractionsEndpoint}, Tools: true, Vision: true},
 	}}}})
 	post := func(path string, data []byte) *httptest.ResponseRecorder {
 		t.Helper()

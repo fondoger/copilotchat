@@ -71,6 +71,13 @@ func (p *streamParser) interactionEvent(event string, data []byte) error {
 			return err
 		}
 		return errStreamDone
+	case "interaction.failed":
+		if chunk.Interaction != nil {
+			if err := streamError(chunk.Interaction.Error); err != nil {
+				return err
+			}
+		}
+		return errors.New("Copilot Interactions request failed")
 	case "interaction.cancelled":
 		return errors.New("Copilot Interactions request was cancelled")
 	case "error":

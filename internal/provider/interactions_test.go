@@ -154,6 +154,7 @@ func TestInteractionsTerminalSnapshotsAndErrors(t *testing.T) {
 		{"JSON response", "application/json", complete, "Answer.", "", false},
 		{"terminal SSE snapshot", "text/event-stream", "event: interaction.completed\ndata: {\"interaction\":" + complete + "}\n\n", "Answer.", "", false},
 		{"upstream SSE error", "text/event-stream", "event: error\ndata: {\"error\":{\"message\":\"missing thought signature\"}}\n\n", "", "missing thought signature", false},
+		{"failed interaction", "text/event-stream", partial + "event: interaction.failed\ndata: {\"interaction\":{\"error\":{\"message\":\"model unavailable\"}}}\n\n", "Answer.", "model unavailable", false},
 		{"upstream JSON error", "application/json", `{"error":{"message":"unknown model"}}`, "", "unknown model", false},
 		{"EOF", "text/event-stream", partial, "Answer.", "before completion", true},
 		{"premature DONE", "text/event-stream", partial + "data: [DONE]\n\n", "Answer.", "before completion", true},

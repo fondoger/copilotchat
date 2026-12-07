@@ -49,6 +49,8 @@ data: {"event_type":"step.start","index":1,"step":{"type":"model_output"}}
 
 data: {"event_type":"step.delta","index":1,"delta":{"type":"text","text":"Looking up."}}
 
+data: {"event_type":"step.delta","index":1,"delta":{"type":"text_annotation_delta","annotations":[{"type":"url_citation","url":"https://example.com/source"}]}}
+
 data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"sig/"}}
 
 data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"+native=="}}
