@@ -153,6 +153,9 @@
 | `temperature` / `top_p` / `stop_sequences` | `1` / `0.9` / `["STOP"]` | 均正常生效，命中 `stop_sequences` 时截断输出 |
 | `tool_choice`（字符串） | `auto` / `any` / `none` / `validated` | 全部支持；`any` 强制工具调用（`status: "requires_action"`）；`none` 不将工具定义计入输入 token（88 → 40） |
 | `tool_choice`（对象） | `{"allowed_tools":{"mode":"any"\|"validated","tools":["beta"]}}` | 正常生效，精确限定允许调用的工具子集 |
+| `parallel_tool_calls` / `disable_parallel_tool_use` | `false` / `true`（顶层或 `generation_config`） | 均返回 HTTP 400 `Unknown parameter` |
+
+Google 原生 Interactions API（`googleapis/python-genai`、`googleapis/js-genai` 的 `CreateModelInteractionParams`、`GenerationConfig`、`ToolChoiceConfig`）同样没有限制单轮并行工具调用的参数（`googleapis/python-genai#1831` 仍为 Open）。桥接层对客户端传入的 `disable_parallel_tool_use` 与 `parallel_tool_calls: false` 做忽略处理，保留请求可用性。
 
 ### 2.5 Tool Retrieval（`tool_search` / `defer_loading`）实测
 
