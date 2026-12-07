@@ -195,6 +195,17 @@ func (p *streamParser) replay() *Replay {
 			}
 			replay.Blocks = append(replay.Blocks, raw)
 		}
+	case "/interactions":
+		for _, index := range sortedIndices(p.blocks) {
+			if !p.closedBlocks[index] {
+				return nil
+			}
+			raw, err := json.Marshal(p.blocks[index])
+			if err != nil {
+				return nil
+			}
+			replay.Blocks = append(replay.Blocks, raw)
+		}
 	case "/responses":
 		// Some proxies omit output snapshots. Keep their streamed text, but
 		// don't claim the remaining tool/reasoning items are a complete replay.

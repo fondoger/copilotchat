@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -22,6 +23,13 @@ func (c *Client) Forward(ctx context.Context, raw provider.RawRequest) (*http.Re
 	provider.CopyProtocolHeaders(req.Header, raw.Header)
 	if raw.Endpoint == "/responses/compact" || raw.Endpoint == "/responses/input_tokens" || raw.Endpoint == "/v1/messages/count_tokens" {
 		req.Header.Set("Accept", "application/json")
+	} else if raw.Endpoint == "/interactions" {
+		var meta struct {
+			Stream bool `json:"stream"`
+		}
+		if json.Unmarshal(raw.Body, &meta) == nil && !meta.Stream {
+			req.Header.Set("Accept", "application/json")
+		}
 	}
 	req.URL.RawQuery = raw.RawQuery
 	return c.Do(req)

@@ -382,26 +382,26 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 		body, _ = json.Marshal(fields)
 	}
 	converted := protocol == "/v1/messages" && !supports(model.Model, "/v1/messages")
-	convertedToChat := converted && !supports(model.Model, "/responses")
+	convertedToInteractions := converted && !supports(model.Model, "/responses")
 	reverse := endpoint == "/responses" && !supports(model.Model, "/responses")
-	reverseToChat := reverse && !supports(model.Model, "/v1/messages")
+	reverseToInteractions := reverse && !supports(model.Model, "/v1/messages")
 	var bridge *responsesBridge
 	var toolSearch *toolSearchContext
 	var messagesSearch *messagesSearchContext
-	var chatTrampoline *chatToolTrampoline
+	var interactionsTrampoline *deferredToolTrampoline
 	countTokens := endpoint == "/v1/messages/count_tokens"
 	if desktop && !countTokens {
 		body = normalizeDesktopEffort(body, model.Model)
 	}
 	stream := false
 	if converted && !countTokens {
-		if convertedToChat {
-			body, stream, chatTrampoline, err = messagesToChatRequest(body, model.Model)
+		if convertedToInteractions {
+			body, stream, interactionsTrampoline, err = messagesToInteractionsRequest(body, model.Model)
 			if err != nil {
 				apiError(w, 400, err.Error())
 				return
 			}
-			endpoint = "/chat/completions"
+			endpoint = "/interactions"
 		} else {
 			body, stream, messagesSearch, err = convertMessagesRequest(body, model.Model, route.classifier || classifierRequest)
 			if err != nil {
@@ -412,13 +412,13 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if reverse {
-		if reverseToChat {
-			body, stream, bridge, err = responsesToChatRequest(body, model.Model)
+		if reverseToInteractions {
+			body, stream, bridge, err = responsesToInteractionsRequest(body, model.Model)
 			if err != nil {
 				apiError(w, 400, err.Error())
 				return
 			}
-			endpoint = "/chat/completions"
+			endpoint = "/interactions"
 		} else {
 			body, stream, bridge, err = responsesToMessages(body, model.Model)
 			if err != nil {
@@ -535,16 +535,16 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if converted {
-		if convertedToChat {
-			writeChatMessagesResponse(w, response, envelope.Model, model.Model.ID, stream, chatTrampoline)
+		if convertedToInteractions {
+			writeInteractionsMessagesResponse(w, response, envelope.Model, model.Model.ID, stream, interactionsTrampoline)
 			return
 		}
 		writeMessagesResponse(w, response, envelope.Model, stream, messagesSearch)
 		return
 	}
 	if reverse {
-		if reverseToChat {
-			writeChatResponsesResponse(w, response, envelope.Model, model.Model.ID, stream, bridge)
+		if reverseToInteractions {
+			writeInteractionsResponsesResponse(w, response, envelope.Model, model.Model.ID, stream, bridge)
 			return
 		}
 		writeResponsesResponse(w, response, envelope.Model, stream, bridge)

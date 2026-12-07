@@ -45,11 +45,11 @@ func TestLocalAgentConfiguration(t *testing.T) {
 	if config, err := Generate(o); err != nil || !strings.Contains(config, `wire_api = "responses"`) {
 		t.Fatal("Messages model was not exposed through the Responses bridge", config, err)
 	}
-	o.Model.Endpoint = "/chat/completions"
+	o.Model.Endpoint = "/interactions"
 	if config, err := Generate(o); err != nil || !strings.Contains(config, `wire_api = "responses"`) {
-		t.Fatal("Chat Completions model was not exposed through the Responses bridge", config, err)
+		t.Fatal("Interactions model was not exposed through the Responses bridge", config, err)
 	}
-	o.Model.Endpoint = "/embeddings"
+	o.Model.Endpoint = "/chat/completions"
 	if _, err = Generate(o); err == nil {
 		t.Fatal("incompatible model accepted")
 	}
@@ -84,11 +84,11 @@ func TestClaudeDefaultsAreOptionalAndProtocolChecked(t *testing.T) {
 	if err != nil || strings.Contains(text, ClaudeModelVariables[0]) || strings.Contains(text, "ANTHROPIC_MODEL") {
 		t.Fatal("unset variable was not omitted", text, err)
 	}
-	o.ClaudeDefaults[ClaudeModelVariables[1]] = localproxy.Model{Model: provider.Model{ID: "gemini-4-neon", Endpoint: "/chat/completions"}}
+	o.ClaudeDefaults[ClaudeModelVariables[1]] = localproxy.Model{Model: provider.Model{ID: "gemini-4-neon", Endpoint: "/interactions"}}
 	if _, err := Generate(o); err != nil {
-		t.Fatal("chat completions default rejected", err)
+		t.Fatal("interactions default rejected", err)
 	}
-	o.ClaudeDefaults[ClaudeModelVariables[1]] = localproxy.Model{Model: provider.Model{ID: "embed-only", Endpoint: "/embeddings"}}
+	o.ClaudeDefaults[ClaudeModelVariables[1]] = localproxy.Model{Model: provider.Model{ID: "chat-only", Endpoint: "/chat/completions"}}
 	if _, err := Generate(o); err == nil {
 		t.Fatal("incompatible default allowed")
 	}

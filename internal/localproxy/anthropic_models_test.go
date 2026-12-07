@@ -74,8 +74,8 @@ func TestAnthropicModelsPagination(t *testing.T) {
 		{"old", "", "", "/responses"},
 		{"new", "2026-10-21T00:00:00Z", "active", "/v1/messages"},
 		{"retired", "2026-10-20T00:00:00Z", "retired", "/v1/messages"},
-		{"deprecated", "2026-10-19T00:00:00Z", "deprecated", "/chat/completions"},
-		{"unsupported", "2026-10-22T00:00:00Z", "active", "/embeddings"},
+		{"deprecated", "2026-10-19T00:00:00Z", "deprecated", "/interactions"},
+		{"unsupported", "2026-10-22T00:00:00Z", "active", "/chat/completions"},
 	} {
 		models = append(models, Model{ID: item.id, Model: provider.Model{ID: item.id, CreatedAt: item.date, Lifecycle: item.lifecycle, Endpoint: item.endpoint}})
 	}

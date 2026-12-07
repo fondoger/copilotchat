@@ -38,7 +38,7 @@ type Options struct {
 func Compatible(model provider.Model, agent string) bool {
 	switch agent {
 	case ClaudeCode, ClaudeDesktop, Codex:
-		return hasEndpoint(model, "/v1/messages") || hasEndpoint(model, "/responses") || hasEndpoint(model, "/chat/completions")
+		return hasEndpoint(model, "/v1/messages") || hasEndpoint(model, "/responses") || hasEndpoint(model, "/interactions")
 	default:
 		return false
 	}

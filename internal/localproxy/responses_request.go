@@ -16,7 +16,7 @@ type responsesBridge struct {
 	custom          map[string]bool
 	pendingSearches map[string]bool
 	tools           *toolSearchContext
-	trampoline      *chatToolTrampoline
+	trampoline      *deferredToolTrampoline
 }
 
 func updatePendingSearches(pending map[string]bool, block object) error {

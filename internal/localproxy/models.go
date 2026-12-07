@@ -70,9 +70,9 @@ func NameModels(models []Model, providers []ProviderIdentity) []Model {
 }
 
 func supportsMessages(m provider.Model) bool {
-	return supports(m, "/v1/messages") || supports(m, "/responses") || supports(m, "/chat/completions")
+	return supports(m, "/v1/messages") || supports(m, "/responses") || supports(m, "/interactions")
 }
 
 func supportsResponses(m provider.Model) bool {
-	return supports(m, "/responses") || supports(m, "/v1/messages") || supports(m, "/chat/completions")
+	return supports(m, "/responses") || supports(m, "/v1/messages") || supports(m, "/interactions")
 }

@@ -46,6 +46,19 @@ func replayParts(replay *Replay, endpoint string) ([]any, error) {
 			}
 			continue
 		}
+		if endpoint == "/interactions" {
+			switch kind {
+			case "thought":
+				parts = append(parts, selectFields(block, []string{"type", "signature", "summary"}))
+			case "model_output":
+				parts = append(parts, selectFields(block, []string{"type", "content"}))
+			case "function_call":
+				parts = append(parts, selectFields(block, []string{"type", "id", "name", "arguments"}))
+			default:
+				return nil, fmt.Errorf("unsupported Interactions replay step %q", kind)
+			}
+			continue
+		}
 		keys := []string{}
 		switch kind {
 		case "message":
