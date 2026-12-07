@@ -76,14 +76,18 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 		tool := obj(v)
 		switch kind := text(tool["type"]); kind {
 		case "function", "custom":
-			name, fn, err := mapResponsesFunctionOrCustomTool(tool, model, bridge, "parameters", true)
+			fn, isCustom, err := responsesToolToInteractionsFunction(tool, "", model)
 			if err != nil {
 				return fail(err)
 			}
+			name := text(fn["name"])
 			if names[name] {
 				return fail(fmt.Errorf("duplicate or conflicting tool name %q", name))
 			}
 			names[name] = true
+			if isCustom {
+				bridge.custom[name] = true
+			}
 			delete(fn, "strict")
 			fn["type"] = "function"
 			tools = append(tools, fn)
@@ -163,10 +167,18 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 				if err != nil {
 					return fail(err)
 				}
-				// Keep mid-conversation system/developer text in place inside input[]
-				// so prefix caching remains stable across turns.
 				if txt != "" {
-					steps = append(steps, object{"type": "user_input", "content": []any{object{"type": "text", "text": txt}}})
+					// Lift leading privileged instructions into system_instruction;
+					// keep mid-conversation entries in place inside input[] so prefix caching stays stable.
+					if len(steps) == 0 {
+						if prev := text(dst["system_instruction"]); prev != "" {
+							dst["system_instruction"] = prev + "\n\n" + txt
+						} else {
+							dst["system_instruction"] = txt
+						}
+					} else {
+						steps = append(steps, object{"type": "user_input", "content": []any{object{"type": "text", "text": txt}}})
+					}
 				}
 			case "user":
 				endAssistantTurn()

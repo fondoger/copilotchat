@@ -511,15 +511,12 @@ func responsesInputArray(src object) ([]any, error) {
 	return nil, errors.New("input must be text or an array")
 }
 
-func mapResponsesFunctionOrCustomTool(tool object, model provider.Model, bridge *responsesBridge, schemaKey string, normalizeSchema bool) (string, object, error) {
+func mapResponsesFunctionOrCustomTool(tool object, model provider.Model, bridge *responsesBridge, schemaKey string) (string, object, error) {
 	kind, name := text(tool["type"]), text(tool["name"])
 	if name == "" {
 		return "", nil, errors.New("tool needs a name")
 	}
-	out := object{"name": name}
-	if desc := text(tool["description"]); desc != "" || !normalizeSchema {
-		out["description"] = desc
-	}
+	out := object{"name": name, "description": text(tool["description"])}
 	if tool["strict"] == true {
 		if !model.StructuredOutputs {
 			return "", nil, errors.New("model does not advertise strict tool schemas")
@@ -530,11 +527,7 @@ func mapResponsesFunctionOrCustomTool(tool object, model provider.Model, bridge 
 		if obj(tool["parameters"]) == nil {
 			return "", nil, errors.New("function parameters must be a JSON schema object")
 		}
-		if normalizeSchema {
-			out[schemaKey] = normalizeToolSchema(tool["parameters"])
-		} else {
-			out[schemaKey] = tool["parameters"]
-		}
+		out[schemaKey] = tool["parameters"]
 	} else {
 		bridge.custom[name] = true
 		schema, desc, err := customToolSchemaAndDescription(tool)
@@ -542,9 +535,7 @@ func mapResponsesFunctionOrCustomTool(tool object, model provider.Model, bridge 
 			return "", nil, err
 		}
 		out[schemaKey] = schema
-		if desc != "" || !normalizeSchema {
-			out["description"] = desc
-		}
+		out["description"] = desc
 	}
 	return name, out, nil
 }

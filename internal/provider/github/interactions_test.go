@@ -144,3 +144,62 @@ func TestNativeInteractionsStreamAndReplay(t *testing.T) {
 		t.Fatalf("expected Accept: application/json for non-streaming /interactions, got %q", accepts[len(accepts)-1])
 	}
 }
+
+func TestNativeInteractionsPreservesLargeIntAndInitialModelOutput(t *testing.T) {
+	var rawBodies []string
+	client := NewClient("token")
+	client.accountLoaded = true
+	client.models["gemini-4-neon"] = provider.Model{ID: "gemini-4-neon", Endpoint: "/interactions", Tools: true}
+	turn := 0
+	client.http = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(r.Body)
+		rawBodies = append(rawBodies, string(body))
+		turn++
+		if turn == 1 {
+			sse := strings.Join([]string{
+				"event: step.start\ndata: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"Hello \"}]}}\n\n",
+				"event: step.delta\ndata: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"world\"}}\n\n",
+				"event: step.stop\ndata: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+				"event: step.start\ndata: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"function_call\",\"id\":\"call_int\",\"name\":\"lookup\",\"arguments\":{}}}\n\n",
+				"event: step.delta\ndata: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"id\\\":9007199254740993}\"}}\n\n",
+				"event: step.stop\ndata: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
+				"event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"requires_action\"}}\n\n",
+			}, "")
+			return mockResponse(r, "text/event-stream", sse), nil
+		}
+		return mockResponse(r, "application/json", `{"status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"ok"}]}]}`), nil
+	})}
+
+	var streamed strings.Builder
+	comp1, err := client.StreamWithEvents(context.Background(), provider.Request{
+		Model:    "gemini-4-neon",
+		Messages: []provider.Message{{Role: "user", Content: "hi"}},
+	}, func(ev provider.StreamEvent) {
+		if ev.Kind == provider.EventText {
+			streamed.WriteString(ev.Delta)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if streamed.String() != "Hello world" || comp1.Content != "Hello world" {
+		t.Fatalf("lost initial model_output text: streamed=%q content=%q", streamed.String(), comp1.Content)
+	}
+	if len(comp1.ToolCalls) != 1 || comp1.ToolCalls[0].Arguments != `{"id":9007199254740993}` {
+		t.Fatalf("large int precision lost in tool call: %+v", comp1.ToolCalls)
+	}
+	_, err = client.StreamWithEvents(context.Background(), provider.Request{
+		Model: "gemini-4-neon",
+		Messages: []provider.Message{
+			{Role: "user", Content: "hi"},
+			comp1.AssistantMessage(),
+			{Role: "tool", ToolCallID: "call_int", Content: "ok"},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rawBodies[1], "9007199254740993") || !strings.Contains(rawBodies[1], "Hello world") {
+		t.Fatalf("replay lost precision or initial text: %s", rawBodies[1])
+	}
+}

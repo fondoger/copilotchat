@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -480,11 +481,24 @@ func (p *streamParser) anthropic(event string, data []byte) error {
 	return nil
 }
 
+func decodeJSONMap(data []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil || m == nil {
+		if err == nil {
+			err = errors.New("expected JSON object")
+		}
+		return nil, err
+	}
+	return m, nil
+}
+
 func (p *streamParser) interactions(event string, data []byte) error {
 	var chunk struct {
-		EventType string         `json:"event_type"`
-		Index     int            `json:"index"`
-		Step      map[string]any `json:"step"`
+		EventType string          `json:"event_type"`
+		Index     int             `json:"index"`
+		Step      json.RawMessage `json:"step"`
 		Delta     struct {
 			Type      string `json:"type"`
 			Text      string `json:"text"`
@@ -513,20 +527,21 @@ func (p *streamParser) interactions(event string, data []byte) error {
 	p.protocol = "/interactions"
 	switch chunk.EventType {
 	case "step.start":
-		if chunk.Step == nil {
+		rawStep, err := decodeJSONMap(chunk.Step)
+		if err != nil {
 			return errors.New("Copilot returned an empty Interactions step")
 		}
 		if p.blocks == nil {
 			p.blocks = make(map[int]map[string]any)
 		}
-		kind, _ := chunk.Step["type"].(string)
+		kind, _ := rawStep["type"].(string)
 		switch kind {
 		case "thought":
 			step := map[string]any{"type": "thought"}
-			if sig, _ := chunk.Step["signature"].(string); sig != "" {
+			if sig, _ := rawStep["signature"].(string); sig != "" {
 				step["signature"] = sig
 			}
-			if summary, ok := chunk.Step["summary"].([]any); ok && len(summary) > 0 {
+			if summary, ok := rawStep["summary"].([]any); ok && len(summary) > 0 {
 				step["summary"] = summary
 				for _, entry := range summary {
 					if m, ok := entry.(map[string]any); ok {
@@ -538,13 +553,24 @@ func (p *streamParser) interactions(event string, data []byte) error {
 			}
 			p.blocks[chunk.Index] = step
 		case "model_output":
-			p.blocks[chunk.Index] = map[string]any{"type": "model_output", "content": []any{}}
+			content := []any{}
+			if initContent, ok := rawStep["content"].([]any); ok && len(initContent) > 0 {
+				content = initContent
+				for _, entry := range initContent {
+					if m, ok := entry.(map[string]any); ok && m["type"] == "text" {
+						if t, _ := m["text"].(string); t != "" {
+							p.text(t)
+						}
+					}
+				}
+			}
+			p.blocks[chunk.Index] = map[string]any{"type": "model_output", "content": content}
 		case "function_call":
-			id, _ := chunk.Step["id"].(string)
-			name, _ := chunk.Step["name"].(string)
+			id, _ := rawStep["id"].(string)
+			name, _ := rawStep["name"].(string)
 			call := p.call(chunk.Index)
 			call.ID, call.Name = id, name
-			args, _ := chunk.Step["arguments"].(map[string]any)
+			args, _ := rawStep["arguments"].(map[string]any)
 			if args == nil {
 				args = map[string]any{}
 			} else if len(args) > 0 {
@@ -641,9 +667,13 @@ func (p *streamParser) closeInteractionsStep(index int) error {
 			var args map[string]any
 			if strings.TrimSpace(partial) == "" {
 				args = map[string]any{}
-			} else if json.Unmarshal([]byte(partial), &args) != nil || args == nil {
-				p.replayInvalid = true
-				return errors.New("Copilot returned invalid tool input JSON")
+			} else {
+				var err error
+				args, err = decodeJSONMap([]byte(partial))
+				if err != nil {
+					p.replayInvalid = true
+					return errors.New("Copilot returned invalid tool input JSON")
+				}
 			}
 			block["arguments"] = args
 		}
@@ -724,8 +754,8 @@ func (p *streamParser) single(endpoint string, data []byte) error {
 			p.blocks = make(map[int]map[string]any)
 		}
 		for index, raw := range result.Steps {
-			var step map[string]any
-			if err := json.Unmarshal(raw, &step); err != nil || step == nil {
+			step, err := decodeJSONMap(raw)
+			if err != nil {
 				return errors.New("invalid Copilot Interactions step")
 			}
 			p.blocks[index] = step

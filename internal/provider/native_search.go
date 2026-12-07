@@ -1,7 +1,6 @@
 package provider
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -32,8 +31,8 @@ func SupportsNativeSearch(model Model) bool {
 func replayParts(replay *Replay, endpoint string) ([]any, error) {
 	parts := make([]any, 0, len(replay.Blocks))
 	for _, raw := range replay.Blocks {
-		var block map[string]any
-		if err := json.Unmarshal(raw, &block); err != nil || block == nil {
+		block, err := decodeJSONMap(raw)
+		if err != nil {
 			return nil, fmt.Errorf("invalid %s assistant replay", endpoint)
 		}
 		kind, _ := block["type"].(string)

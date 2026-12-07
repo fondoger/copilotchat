@@ -811,4 +811,46 @@ func TestInteractionsIncompleteTruncationToleratesTruncatedTrampoline(t *testing
 	if strings.Contains(wr.Body.String(), "event: error") || !strings.Contains(wr.Body.String(), "event: response.incomplete") {
 		t.Fatalf("expected clean response.incomplete termination for Responses, got: %s", wr.Body.String())
 	}
+
+	// Truncated direct function_call on Messages streaming is also dropped cleanly on incomplete.
+	directTruncSSE := interactionsSSE(
+		`{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"call_direct_trunc","name":"Read","arguments":{}}}`,
+		`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{\"path\":"}}`,
+		`{"event_type":"step.stop","index":0}`,
+		`{"event_type":"interaction.completed","interaction":{"id":"","status":"incomplete","model":"gemini-4-neon","usage":{"total_input_tokens":50,"total_output_tokens":100}}}`,
+	)
+	wDirect := httptest.NewRecorder()
+	rDirect := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(directTruncSSE))}
+	writeInteractionsMessagesResponse(wDirect, rDirect, "gemini-4-neon", "gemini-4-neon", true, nil)
+	if strings.Contains(wDirect.Body.String(), "call_direct_trunc") || strings.Contains(wDirect.Body.String(), "event: error") || !strings.Contains(wDirect.Body.String(), `"stop_reason":"max_tokens"`) {
+		t.Fatalf("expected truncated direct call dropped with max_tokens, got: %s", wDirect.Body.String())
+	}
+}
+
+func TestResponsesInteractionsLiftsLeadingDeveloperInstructionOnly(t *testing.T) {
+	model := provider.Model{ID: "gemini-4-neon", Endpoint: "/interactions"}
+	body := []byte(`{
+		"model": "gemini-4-neon",
+		"instructions": "Base instructions.",
+		"input": [
+			{"type": "message", "role": "developer", "content": "Leading developer rule."},
+			{"type": "message", "role": "user", "content": "Hi"},
+			{"type": "message", "role": "developer", "content": "Mid-turn environment note."}
+		]
+	}`)
+	enc, _, _, err := responsesToInteractionsRequest(body, model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := parsed(t, string(enc))
+	if got := text(req["system_instruction"]); got != "Base instructions.\n\nLeading developer rule." {
+		t.Fatalf("system_instruction=%q, want leading developer lifted", got)
+	}
+	steps := array(req["input"])
+	if len(steps) != 2 {
+		t.Fatalf("expected 2 input steps (user + mid-turn developer), got %d: %v", len(steps), steps)
+	}
+	if text(obj(array(obj(steps[1])["content"])[0])["text"]) != "Mid-turn environment note." {
+		t.Fatalf("expected mid-turn developer kept in input[], got: %v", steps[1])
+	}
 }

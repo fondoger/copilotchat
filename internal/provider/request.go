@@ -84,8 +84,8 @@ func RequestBody(request Request, model Model) (map[string]any, bool, error) {
 					})
 				}
 				for _, call := range message.ToolCalls {
-					var args map[string]any
-					if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil || args == nil {
+					args, err := decodeJSONMap([]byte(call.Arguments))
+					if err != nil {
 						return nil, false, fmt.Errorf("invalid arguments for tool %s", call.Name)
 					}
 					if !signed {

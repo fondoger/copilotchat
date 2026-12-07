@@ -54,9 +54,11 @@ func messagesToInteractionsRequest(body []byte, model provider.Model) ([]byte, b
 		switch role {
 		case "system", "developer":
 			var parts []string
+			hasToolAddition := false
 			for _, v := range blocks {
 				block := obj(v)
 				if role == "system" && block["type"] == "tool_addition" {
+					hasToolAddition = true
 					mapped, strict, err := convertInteractionsToolAddition(block, model)
 					if err != nil {
 						return fail(fmt.Errorf("messages[%d]: %w", index, err))
@@ -84,13 +86,22 @@ func messagesToInteractionsRequest(body []byte, model provider.Model) ([]byte, b
 					parts = append(parts, s)
 				}
 			}
-			// Keep mid-conversation system/developer text in place inside input[]
-			// so appending turns never invalidates the cached prompt prefix.
 			if len(parts) > 0 {
-				steps = append(steps, object{
-					"type":    "user_input",
-					"content": []any{object{"type": "text", "text": strings.Join(parts, "\n\n")}},
-				})
+				joined := strings.Join(parts, "\n\n")
+				// Lift leading privileged instructions into system_instruction;
+				// keep mid-conversation entries in place so prefix caching stays intact.
+				if len(steps) == 0 && !hasToolAddition {
+					if prev := text(dst["system_instruction"]); prev != "" {
+						dst["system_instruction"] = prev + "\n\n" + joined
+					} else {
+						dst["system_instruction"] = joined
+					}
+				} else {
+					steps = append(steps, object{
+						"type":    "user_input",
+						"content": []any{object{"type": "text", "text": joined}},
+					})
+				}
 			}
 
 		case "user":
@@ -672,18 +683,16 @@ func writeInteractionsMessageJSON(w http.ResponseWriter, interaction object, mod
 }
 
 type interactionsMsgStep struct {
-	kind           string
-	id             string
-	name           string
-	initArgs       object
-	args           strings.Builder
-	summary        strings.Builder
-	signature      strings.Builder
-	block          *messageBlock
-	buffered       bool
-	stopped        bool
-	streamedArgs   bool
-	deferredErr    error
+	kind        string
+	id          string
+	name        string
+	initArgs    object
+	args        strings.Builder
+	summary     strings.Builder
+	signature   strings.Builder
+	block       *messageBlock
+	stopped     bool
+	deferredErr error
 }
 
 type interactionsMessagesStream struct {
@@ -831,20 +840,6 @@ func (s *interactionsMessagesStream) handleStepStart(index int, step object) err
 		}
 		st.name = text(step["name"])
 		st.initArgs = obj(step["arguments"])
-		if s.trampoline.isTrampoline(st.name) {
-			st.buffered = true
-			return nil
-		}
-		if st.name == "" {
-			st.buffered = true
-			return nil
-		}
-		b, err := s.openBlock("tool_use", object{"type": "tool_use", "id": st.id, "name": st.name, "input": object{}})
-		if err != nil {
-			return err
-		}
-		st.block = b
-		s.hasTools = true
 	}
 	return nil
 }
@@ -877,14 +872,8 @@ func (s *interactionsMessagesStream) handleStepDelta(index int, delta object) er
 		}
 	case "arguments_delta":
 		if st.kind == "function_call" {
-			chunk := text(delta["arguments"])
-			if chunk == "" {
-				return nil
-			}
-			st.args.WriteString(chunk)
-			if !st.buffered && st.block != nil {
-				st.streamedArgs = true
-				return s.delta(st.block, chunk)
+			if chunk := text(delta["arguments"]); chunk != "" {
+				st.args.WriteString(chunk)
 			}
 		}
 	}
@@ -917,42 +906,39 @@ func (s *interactionsMessagesStream) handleStepStop(index int) error {
 			encoded, _ := json.Marshal(st.initArgs)
 			rawArgs = string(encoded)
 		}
-		if st.buffered {
-			if s.trampoline.isTrampoline(st.name) {
-				targetName, _, targetArgsJSON, err := s.trampoline.unwrapCall(rawArgs)
-				if err != nil {
-					// Defer error until finish() so status="incomplete" truncations are tolerated.
-					st.deferredErr = err
-					return nil
-				}
-				b, err := s.openBlock("tool_use", object{"type": "tool_use", "id": st.id, "name": targetName, "input": object{}})
-				if err != nil {
-					return err
-				}
-				st.block = b
-				s.hasTools = true
-				if err := s.delta(b, targetArgsJSON); err != nil {
-					return err
-				}
-				return s.closeBlock(b)
+		targetName := st.name
+		targetArgsJSON := rawArgs
+		if s.trampoline.isTrampoline(st.name) {
+			var err error
+			targetName, _, targetArgsJSON, err = s.trampoline.unwrapCall(rawArgs)
+			if err != nil {
+				// Defer error until finish() so status="incomplete" truncations are tolerated.
+				st.deferredErr = err
+				return nil
 			}
-			if st.name == "" {
+		} else {
+			if targetName == "" {
 				st.deferredErr = errors.New("Interactions function_call is missing its name")
 				return nil
 			}
-			return nil
-		}
-		if st.block != nil {
-			if !st.streamedArgs {
-				if strings.TrimSpace(rawArgs) == "" {
-					rawArgs = "{}"
-				}
-				if err := s.delta(st.block, rawArgs); err != nil {
-					return err
-				}
+			if strings.TrimSpace(targetArgsJSON) == "" {
+				targetArgsJSON = "{}"
 			}
-			return s.closeBlock(st.block)
+			if _, err := decodeObject([]byte(targetArgsJSON)); err != nil {
+				st.deferredErr = fmt.Errorf("Interactions returned invalid tool arguments: %w", err)
+				return nil
+			}
 		}
+		b, err := s.openBlock("tool_use", object{"type": "tool_use", "id": st.id, "name": targetName, "input": object{}})
+		if err != nil {
+			return err
+		}
+		st.block = b
+		s.hasTools = true
+		if err := s.delta(b, targetArgsJSON); err != nil {
+			return err
+		}
+		return s.closeBlock(b)
 	}
 	return nil
 }
