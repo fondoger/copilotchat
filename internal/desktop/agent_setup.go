@@ -54,6 +54,12 @@ func agentInfo(agent string) agentMeta {
 			instructions: "Merge into config.toml. The model catalog is maintained automatically; restart Codex after model changes.",
 			restart:      "Restart Codex CLI or ChatGPT Desktop to use this configuration.",
 		}
+	case agentconfig.CopilotCLI:
+		return agentMeta{
+			file:         "~/.copilot/providers.json",
+			instructions: "Merge Copilot Chat providers and models into providers.json while keeping unrelated providers. OpenAI models use the OpenAI protocol; other models use the Anthropic protocol. Restart Copilot CLI, then choose a model with /model or --model.",
+			restart:      "Restart GitHub Copilot CLI to use this configuration.",
+		}
 	default:
 		return agentMeta{
 			file:         "~/.claude/settings.json",
@@ -260,16 +266,21 @@ func (a *app) llmGatewaySettings(c *ui.Context) {
 func (a *app) agentConfigurationSettings(c *ui.Context, p *store.ForwardProfile) {
 	s, t := &a.agentSetup, c.Theme()
 	agent := p.Agent
-	if agent != agentconfig.Codex && agent != agentconfig.ClaudeDesktop {
+	if agent != agentconfig.Codex && agent != agentconfig.ClaudeDesktop && agent != agentconfig.CopilotCLI {
 		agent = agentconfig.ClaudeCode
 	}
 	models := a.agentModels(p, agent)
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
-		ui.Row(c).FillWidth().Gap(10).Children(func() {
+		ui.Row(c).FillWidth().Gap(10).Wrap().AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "Agent").FontSize(12).FontWeight(500).Grow(1)
 			ui.Row(c).Padding(2).Gap(2).Radius(6).Border(1, t.Border).Children(func() {
-				for _, item := range []setupOption{{agentconfig.ClaudeCode, "Claude Code"}, {agentconfig.ClaudeDesktop, "Claude Desktop"}, {agentconfig.Codex, "Codex"}} {
-					b := ui.ButtonBase(c.Key("agent-"+item.id)).Padding(5, 12).Radius(4).Label(item.id).OnClick(func() { p.Agent = item.id; s.notice = ""; a.saveSettings() })
+				for _, item := range []setupOption{
+					{agentconfig.ClaudeCode, "Claude Code"},
+					{agentconfig.ClaudeDesktop, "Claude Desktop"},
+					{agentconfig.Codex, "Codex"},
+					{agentconfig.CopilotCLI, "Copilot CLI"},
+				} {
+					b := ui.ButtonBase(c.Key("agent-"+item.id)).Padding(5, 10).Radius(4).Label(item.id).OnClick(func() { p.Agent = item.id; s.notice = ""; a.saveSettings() })
 					if item.id == agent {
 						b.Background(t.Surface).Shadow(0, 1, 3, 0, ui.RGBA(0, 0, 0, .1))
 					}
