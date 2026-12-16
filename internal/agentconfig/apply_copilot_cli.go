@@ -19,7 +19,7 @@ func copilotCLIProvidersPath(home string) string {
 }
 
 func isManagedCopilotCLIProvider(name string) bool {
-	return name == copilotCLIOpenAIProvider || name == copilotCLIOpenAIChatProvider || name == copilotCLIAnthropicProvider
+	return name == copilotCLIOpenAIProvider || name == copilotCLICompletionsProvider || name == copilotCLIAnthropicProvider
 }
 
 func decodeCopilotCLIArray(doc jsonObject, field string) ([]json.RawMessage, error) {

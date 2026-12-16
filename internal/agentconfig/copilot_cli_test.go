@@ -74,6 +74,13 @@ func TestCopilotCLIModelProtocolSelection(t *testing.T) {
 					ID: "deepseek-chat-only", Name: "DeepSeek Chat Only", Endpoint: "/chat/completions",
 				},
 			},
+			{
+				ID:           "github-copilot/embed-only",
+				ProviderName: "GitHub Copilot",
+				Model: provider.Model{
+					ID: "embed-only", Name: "Embed Only", Endpoint: "/embeddings",
+				},
+			},
 		},
 	}
 	text, err := Generate(o)
@@ -89,26 +96,27 @@ func TestCopilotCLIModelProtocolSelection(t *testing.T) {
 	}
 	wantProviders := []copilotCLIProvider{
 		{Name: copilotCLIOpenAIProvider, Type: "openai", BaseURL: o.BaseURL, APIKey: o.Key, WireAPI: "responses"},
-		{Name: copilotCLIOpenAIChatProvider, Type: "openai", BaseURL: o.BaseURL, APIKey: o.Key, WireAPI: "completions"},
+		{Name: copilotCLICompletionsProvider, Type: "openai", BaseURL: o.BaseURL, APIKey: o.Key, WireAPI: "completions"},
 		{Name: copilotCLIAnthropicProvider, Type: "anthropic", BaseURL: o.BaseURL, APIKey: o.Key},
 	}
 	if !reflect.DeepEqual(cfg.Providers, wantProviders) {
 		t.Fatalf("providers = %+v, want %+v", cfg.Providers, wantProviders)
 	}
-	if len(cfg.Models) != 6 {
-		t.Fatalf("expected 6 compatible models (excluding chat-only non-OpenAI), got %d:\n%s", len(cfg.Models), text)
+	if len(cfg.Models) != 7 {
+		t.Fatalf("expected 7 compatible models (excluding embeddings-only), got %d:\n%s", len(cfg.Models), text)
 	}
 	byID := map[string]map[string]any{}
 	for _, m := range cfg.Models {
 		byID[m["id"].(string)] = m
 	}
 	wantProvider := map[string]string{
-		"github-copilot/gpt-5.4":           copilotCLIOpenAIProvider,
-		"github-copilot/gpt-4o":            copilotCLIOpenAIChatProvider,
-		"github-copilot/o3-mini":           copilotCLIOpenAIProvider,
-		"github-copilot/claude-sonnet-4.6": copilotCLIAnthropicProvider,
-		"github-copilot/gemini-4-neon":     copilotCLIAnthropicProvider,
-		"github-copilot/grok-code-fast-1":  copilotCLIAnthropicProvider,
+		"github-copilot/gpt-5.4":            copilotCLIOpenAIProvider,
+		"github-copilot/gpt-4o":             copilotCLICompletionsProvider,
+		"github-copilot/o3-mini":            copilotCLIOpenAIProvider,
+		"github-copilot/claude-sonnet-4.6":  copilotCLIAnthropicProvider,
+		"github-copilot/gemini-4-neon":      copilotCLIAnthropicProvider,
+		"github-copilot/grok-code-fast-1":   copilotCLIAnthropicProvider,
+		"github-copilot/deepseek-chat-only": copilotCLICompletionsProvider,
 	}
 	for id, want := range wantProvider {
 		entry := byID[id]
@@ -142,9 +150,9 @@ func TestCopilotCLIOmitsUnusedProvidersAndRejectsEmptyCatalog(t *testing.T) {
 	}
 	if _, err := Generate(Options{
 		Agent: CopilotCLI, BaseURL: base, Key: "copilotchat",
-		Models: []localproxy.Model{{ID: "github-copilot/chat-only", Model: provider.Model{ID: "chat-only", Endpoint: "/chat/completions"}}},
+		Models: []localproxy.Model{{ID: "github-copilot/embed-only", Model: provider.Model{ID: "embed-only", Endpoint: "/embeddings"}}},
 	}); err == nil {
-		t.Fatal("chat-only non-OpenAI model accepted")
+		t.Fatal("unsupported endpoint model accepted")
 	}
 
 	text, err := Generate(Options{
@@ -171,15 +179,19 @@ func TestCopilotCLIOpenAIModelClassification(t *testing.T) {
 		"o1", "o1-mini", "o3", "o3-mini", "o4-mini",
 		"codex-mini-latest", "chatgpt-4o-latest",
 		"openai/gpt-5", "openai/custom", "azure/gpt-5.2",
+		"openrouter/openai/gpt-4o", "openrouter/openai/custom",
+		"azure/openai/gpt-5.2", "azure/us-east/gpt-5.2", "provider/region/o3-mini",
 	} {
 		if !isOpenAIModel(id) {
 			t.Errorf("isOpenAIModel(%q) = false, want true", id)
 		}
 	}
 	for _, id := range []string{
+		"", "openai",
 		"claude-sonnet-4.6", "claude-opus-4.6", "claude-fable-5-2",
 		"gemini-4-neon", "gemini-2.5-pro", "grok-code-fast-1",
 		"mai-code-1.1-flash", "deepseek-r1", "opus-4", "o2-custom",
+		"openrouter/anthropic/claude-sonnet-4.6", "openrouter/google/gemini-2.5-pro",
 	} {
 		if isOpenAIModel(id) {
 			t.Errorf("isOpenAIModel(%q) = true, want false", id)
@@ -205,7 +217,7 @@ func TestApplyCopilotCLIMergesPreservingExternalProvidersAndIdempotency(t *testi
       "apiKey": "old-key"
     },
     {
-      "name": "copilot-chat-openai-chat",
+      "name": "copilot-chat-completions",
       "type": "openai",
       "baseUrl": "http://127.0.0.1:39321/old",
       "apiKey": "old-key"
@@ -223,7 +235,7 @@ func TestApplyCopilotCLIMergesPreservingExternalProvidersAndIdempotency(t *testi
     },
     {
       "id": "github-copilot/old-gpt-4o",
-      "provider": "copilot-chat-openai-chat"
+      "provider": "copilot-chat-completions"
     }
   ]
 }`

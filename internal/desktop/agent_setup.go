@@ -57,7 +57,7 @@ func agentInfo(agent string) agentMeta {
 	case agentconfig.CopilotCLI:
 		return agentMeta{
 			file:         "~/.copilot/providers.json",
-			instructions: "Merge Copilot Chat providers and models into providers.json while keeping unrelated providers. OpenAI models use the OpenAI protocol; other models use the Anthropic protocol. Restart Copilot CLI, then choose a model with /model or --model.",
+			instructions: "Merge Copilot Chat providers and models into providers.json while keeping unrelated providers. OpenAI and chat-completions-only models use the OpenAI protocol; other models use the Anthropic protocol. Restart Copilot CLI, then choose a model with /model or --model.",
 			restart:      "Restart GitHub Copilot CLI to use this configuration.",
 		}
 	default:

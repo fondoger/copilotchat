@@ -13,9 +13,9 @@ import (
 const CopilotCLI = "GitHub Copilot CLI"
 
 const (
-	copilotCLIOpenAIProvider     = "copilot-chat-openai"
-	copilotCLIOpenAIChatProvider = "copilot-chat-openai-chat"
-	copilotCLIAnthropicProvider  = "copilot-chat-anthropic"
+	copilotCLIOpenAIProvider      = "copilot-chat-openai"
+	copilotCLICompletionsProvider = "copilot-chat-completions"
+	copilotCLIAnthropicProvider   = "copilot-chat-anthropic"
 )
 
 var copilotCLIRecognizedEfforts = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
@@ -30,23 +30,27 @@ type copilotCLIProvider struct {
 
 func isOpenAIModel(upstreamID string) bool {
 	id := strings.ToLower(strings.TrimSpace(upstreamID))
-	if prefix, rest, ok := strings.Cut(id, "/"); ok {
-		if prefix == "openai" {
+	if id == "" {
+		return false
+	}
+	parts := strings.Split(id, "/")
+	for _, seg := range parts[:len(parts)-1] {
+		if seg == "openai" {
 			return true
 		}
-		id = rest
 	}
-	if id == "gpt" || strings.HasPrefix(id, "gpt-") || strings.HasPrefix(id, "gpt.") {
+	model := parts[len(parts)-1]
+	if model == "gpt" || strings.HasPrefix(model, "gpt-") || strings.HasPrefix(model, "gpt.") {
 		return true
 	}
-	if id == "codex" || strings.HasPrefix(id, "codex-") || strings.HasSuffix(id, "-codex") {
+	if model == "codex" || strings.HasPrefix(model, "codex-") || strings.HasSuffix(model, "-codex") {
 		return true
 	}
-	if strings.HasPrefix(id, "chatgpt-") {
+	if strings.HasPrefix(model, "chatgpt-") {
 		return true
 	}
 	for _, family := range []string{"o1", "o3", "o4"} {
-		if id == family || strings.HasPrefix(id, family+"-") || strings.HasPrefix(id, family+".") {
+		if model == family || strings.HasPrefix(model, family+"-") || strings.HasPrefix(model, family+".") {
 			return true
 		}
 	}
@@ -59,7 +63,7 @@ func copilotCLIProviderFor(model provider.Model) (string, bool) {
 			return copilotCLIOpenAIProvider, true
 		}
 		if hasEndpoint(model, "/chat/completions") {
-			return copilotCLIOpenAIChatProvider, true
+			return copilotCLICompletionsProvider, true
 		}
 		if hasEndpoint(model, "/v1/messages") || hasEndpoint(model, "/interactions") {
 			return copilotCLIOpenAIProvider, true
@@ -68,6 +72,9 @@ func copilotCLIProviderFor(model provider.Model) (string, bool) {
 	}
 	if hasEndpoint(model, "/v1/messages") || hasEndpoint(model, "/responses") || hasEndpoint(model, "/interactions") {
 		return copilotCLIAnthropicProvider, true
+	}
+	if hasEndpoint(model, "/chat/completions") {
+		return copilotCLICompletionsProvider, true
 	}
 	return "", false
 }
@@ -108,9 +115,9 @@ func generateCopilotCLI(o Options) (string, error) {
 			WireAPI: "responses",
 		})
 	}
-	if used[copilotCLIOpenAIChatProvider] {
+	if used[copilotCLICompletionsProvider] {
 		providers = append(providers, copilotCLIProvider{
-			Name:    copilotCLIOpenAIChatProvider,
+			Name:    copilotCLICompletionsProvider,
 			Type:    "openai",
 			BaseURL: o.BaseURL,
 			APIKey:  o.Key,
