@@ -141,6 +141,11 @@ func TestAgentSetupSelectionAndProtocols(t *testing.T) {
 	if configErr != nil || !tester.HasText("~/.copilot/providers.json") || !strings.Contains(configText, `"type": "openai"`) || !strings.Contains(configText, `"type": "anthropic"`) {
 		t.Fatal("Copilot CLI configuration missing expected providers", configText, configErr)
 	}
+	settingsClick(t, tester, agentconfig.PiAgent)
+	configText, configErr = a.agentConfiguration(a.selectedForwardProfile(), agentconfig.PiAgent)
+	if configErr != nil || !tester.HasText("~/.pi/agent/models.json") || !strings.Contains(configText, `"openai-responses"`) || !strings.Contains(configText, `"anthropic-messages"`) {
+		t.Fatal("Pi Agent configuration missing expected APIs", configText, configErr)
+	}
 	settingsClick(t, tester, agentconfig.Codex)
 	a.providers[store.DefaultProviderID].models = a.providers[store.DefaultProviderID].models[:1]
 	tester.Frame()

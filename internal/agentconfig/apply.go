@@ -46,6 +46,8 @@ func Apply(agent, config string) (ApplyResult, error) {
 		return applyCodex(filepath.Join(home, ".codex", "config.toml"), []byte(config))
 	case CopilotCLI:
 		return applyCopilotCLI(copilotCLIProvidersPath(home), []byte(config))
+	case PiAgent:
+		return applyPiAgent(piModelsPath(home), []byte(config))
 	default:
 		return ApplyResult{}, errors.New("select a supported agent")
 	}

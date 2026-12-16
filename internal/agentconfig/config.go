@@ -42,6 +42,9 @@ func Compatible(model provider.Model, agent string) bool {
 	case CopilotCLI:
 		_, ok := copilotCLIProviderFor(model)
 		return ok
+	case PiAgent:
+		_, ok := piAPIFor(model)
+		return ok
 	default:
 		return false
 	}
@@ -55,7 +58,7 @@ func hasEndpoint(model provider.Model, endpoint string) bool {
 }
 
 func Generate(o Options) (string, error) {
-	if o.Agent != ClaudeCode && o.Agent != ClaudeDesktop && o.Agent != Codex && o.Agent != CopilotCLI {
+	if o.Agent != ClaudeCode && o.Agent != ClaudeDesktop && o.Agent != Codex && o.Agent != CopilotCLI && o.Agent != PiAgent {
 		return "", errors.New("select a supported agent")
 	}
 	if o.Agent == Codex && (o.Model.ID == "" || !Compatible(o.Model, o.Agent)) {
@@ -154,6 +157,9 @@ func Generate(o Options) (string, error) {
 	}
 	if o.Agent == CopilotCLI {
 		return generateCopilotCLI(o)
+	}
+	if o.Agent == PiAgent {
+		return generatePiAgent(o)
 	}
 	if o.CatalogPath == "" {
 		return "", errors.New("local Codex model catalog is unavailable")
