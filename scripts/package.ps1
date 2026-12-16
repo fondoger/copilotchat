@@ -31,8 +31,11 @@ try {
         throw 'Release packaging requires configured signed updates and MYGO_UPDATER_PRIVATE_KEY.'
     }
     $goos, $goarch = $Platform.Split('/')
-    if (($goos -eq 'darwin' -and -not $IsMacOS) -or ($goos -eq 'windows' -and -not $IsWindows)) {
-        throw "Packaging $Platform needs its native OS (macOS for codesign/DMG, Windows for NSIS)."
+    if ($goos -eq 'darwin' -and -not $IsMacOS) {
+        throw "Packaging $Platform needs macOS (codesign/DMG/ditto)."
+    }
+    if ($goos -eq 'windows' -and -not $IsWindows -and -not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+        throw "Packaging $Platform on non-Windows requires NSIS (makensis)."
     }
     $env:CGO_ENABLED = '0'
     Invoke-CheckedCommand -Command go -Arguments @('mod', 'verify')

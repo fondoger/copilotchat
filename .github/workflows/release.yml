@@ -39,19 +39,26 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 jobs:
-  prepare:
+  linux:
+    name: Test, Build Windows & Publish
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
       channel: ${{ steps.version.outputs.channel }}
       source: ${{ steps.version.outputs.source }}
-      create-tag: ${{ steps.version.outputs.create-tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: true
       - name: Restore release identity on retry
         if: github.run_attempt > 1
         continue-on-error: true
@@ -76,53 +83,41 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 14
-
-  release-tests:
-    needs: prepare
-    uses: ./.github/workflows/release-tests.yml
-    with:
-      source-ref: ${{ needs.prepare.outputs.source }}
-
-  build:
-    needs: prepare
-    uses: ./.github/workflows/build.yml
-    with:
-      source-ref: ${{ needs.prepare.outputs.source }}
-      release-tag: ${{ needs.prepare.outputs.tag }}
-      require-signed-updates: true
-    secrets:
-      updater-private-key: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
-
-  publish:
-    needs: [prepare, build, release-tests]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          # Use this workflow's publisher, while reading app metadata from the release source.
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        with:
-          go-version-file: go.mod
-          cache: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          pattern: packages-*
-          merge-multiple: true
-          path: release
-      - name: Verify every package and publish
+      - name: Run tests and vet
+        shell: pwsh
+        run: |
+          . ./scripts/release-common.ps1
+          Invoke-CheckedCommand -Command go -Arguments @('test', './...', '-count=1', '-timeout', '5m')
+          Invoke-CheckedCommand -Command go -Arguments @('vet', './...')
+          Invoke-CheckedCommand -Command go -Arguments @('tool', 'mygo', 'vet')
+          Invoke-CheckedCommand -Command go -Arguments @('test', '-race', './internal/appupdate', './internal/localproxy', '-count=1')
+          ./scripts/test-release.ps1
+      - name: Install NSIS
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nsis
+      - name: Package Windows x64 and ARM64
+        shell: pwsh
+        env:
+          EXPECTED_TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_SOURCE: ${{ steps.version.outputs.source }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: |
+          if ((git rev-parse HEAD) -cne $env:RELEASE_SOURCE) {
+            git checkout --detach $env:RELEASE_SOURCE
+          }
+          ./scripts/package.ps1 -Platform 'windows/amd64' -ExpectedTag $env:EXPECTED_TAG -RequireSignedUpdates -SkipTests
+          ./scripts/package.ps1 -Platform 'windows/arm64' -ExpectedTag $env:EXPECTED_TAG -RequireSignedUpdates -SkipTests
+      - name: Publish Windows release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-          RELEASE_SOURCE: ${{ needs.prepare.outputs.source }}
-          CREATE_TAG: ${{ needs.prepare.outputs.create-tag }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_SOURCE: ${{ steps.version.outputs.source }}
+          CREATE_TAG: ${{ steps.version.outputs.create-tag }}
         run: |
           . ./scripts/release-common.ps1
+          git checkout -- mygo.json
           git show-ref --verify --quiet "refs/tags/$env:RELEASE_TAG"
           if ($LASTEXITCODE -eq 1 -and $env:CREATE_TAG -eq 'true') {
             Invoke-CheckedCommand -Command git -Arguments @('tag', $env:RELEASE_TAG, $env:RELEASE_SOURCE)
@@ -132,4 +127,37 @@ jobs:
           if ((Resolve-ReleaseTagCommit $env:RELEASE_TAG) -cne $env:RELEASE_SOURCE) {
             throw 'The release tag points at a different source commit.'
           }
-          ./scripts/publish-release.ps1 -Tag $env:RELEASE_TAG -CreateTag:($env:CREATE_TAG -eq 'true')
+          ./scripts/publish-release.ps1 -Tag $env:RELEASE_TAG -CreateTag:($env:CREATE_TAG -eq 'true') -Targets @('windows/amd64', 'windows/arm64')
+
+  macos:
+    name: Build & Append macOS
+    needs: linux
+    runs-on: macos-15
+    timeout-minutes: 35
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.linux.outputs.source }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Package and append macOS
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.linux.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.linux.outputs.version }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: |
+          . ./scripts/release-common.ps1
+          $targets = @(Get-ReleasePlatforms $env:RELEASE_VERSION | Where-Object { $_.platform.StartsWith('darwin/') } | ForEach-Object { $_.platform })
+          foreach ($platform in $targets) {
+            ./scripts/package.ps1 -Platform $platform -ExpectedTag $env:RELEASE_TAG -RequireSignedUpdates -SkipTests
+          }
+          git checkout -- mygo.json
+          ./scripts/publish-release.ps1 -Tag $env:RELEASE_TAG -Append -Targets $targets

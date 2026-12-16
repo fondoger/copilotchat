@@ -62,13 +62,26 @@ function gh {
         return $global:copilotChatReleaseTest.Release | ConvertTo-Json -Depth 10 -Compress
     }
     if ($command.StartsWith("release upload $tag ")) {
-        $global:copilotChatReleaseTest.Release.assets = @(Get-ChildItem -LiteralPath release -File | ForEach-Object {
-            $digest = 'sha256:' + (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        $byName = [ordered]@{}
+        foreach ($existingAsset in @($global:copilotChatReleaseTest.Release.assets)) {
+            $byName[$existingAsset.name] = $existingAsset
+        }
+        $clobberIdx = [Array]::IndexOf($arguments, '--clobber')
+        $uploadFiles = if ($clobberIdx -ge 0 -and $clobberIdx + 1 -lt $arguments.Count) {
+            @($arguments[($clobberIdx + 1)..($arguments.Count - 1)])
+        } else {
+            @(Get-ChildItem -LiteralPath release -File | ForEach-Object FullName)
+        }
+        foreach ($item in $uploadFiles) {
+            $file = Get-Item -LiteralPath $item
+            $digest = 'sha256:' + (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($global:copilotChatReleaseTest.BadDigest) { $digest = 'sha256:' + ('0' * 64) }
-            $asset = [ordered]@{ name = $_.Name; state = 'uploaded'; size = $_.Length }
+            $asset = [ordered]@{ name = $file.Name; state = 'uploaded'; size = $file.Length }
             if (-not $global:copilotChatReleaseTest.OmitDigest) { $asset.digest = $digest }
-            [pscustomobject]$asset
-        })
+            $byName[$file.Name] = [pscustomobject]$asset
+            $global:copilotChatReleaseTest.UploadedContent[$file.Name] = [IO.File]::ReadAllBytes($file.FullName)
+        }
+        $global:copilotChatReleaseTest.Release.assets = @($byName.Values)
         return
     }
     if ($command -eq 'api repos/test-owner/test-repo/releases/414008935') {
@@ -78,7 +91,11 @@ function gh {
     if ($command.StartsWith("release download $tag ")) {
         $name = $arguments[[Array]::IndexOf($arguments, '--pattern') + 1]
         $destination = $arguments[[Array]::IndexOf($arguments, '--dir') + 1]
-        Copy-Item -LiteralPath (Join-Path release $name) -Destination (Join-Path $destination $name) -Force
+        if ($global:copilotChatReleaseTest.UploadedContent.ContainsKey($name)) {
+            [IO.File]::WriteAllBytes((Join-Path $destination $name), $global:copilotChatReleaseTest.UploadedContent[$name])
+        } else {
+            Copy-Item -LiteralPath (Join-Path release $name) -Destination (Join-Path $destination $name) -Force
+        }
         return
     }
     if ($command -eq "release edit $tag --repo test-owner/test-repo --draft=false --latest" -or
@@ -135,6 +152,7 @@ function Reset-TestState {
         Latest = $true
         TagsCreated = 0
         TagList = @('v0.2.0')
+        UploadedContent = @{}
         Config = [pscustomobject]@{ name = 'Copilot Chat'; version = '0.3.0' }
     }
     $env:GITHUB_REPOSITORY = 'test-owner/test-repo'
@@ -361,6 +379,37 @@ try {
     & $publisher -Tag v0.3.1-dev.42
     Assert-True ($global:copilotChatReleaseTest.Release.assets.Count -eq 13 -and -not $global:copilotChatReleaseTest.Release.draft) 'Dev must verify and publish all three signed update archives and manifests.'
     Write-Host 'PASS: signed dev publication verifies exactly three native targets'
+
+    # Two-phase publish: Linux publishes Windows assets immediately, macOS appends to the same published release.
+    Reset-TestState
+    $global:copilotChatReleaseTest.Config = [pscustomobject]@{ name = 'Copilot Chat'; version = '0.3.0' }
+    Remove-Item -LiteralPath (Join-Path $fixtureRoot 'release') -Recurse -Force
+    New-Item -ItemType Directory -Path (Join-Path $fixtureRoot 'release') | Out-Null
+    foreach ($name in Get-ReleaseAssetNames -Version '0.3.0' -Targets @('windows/amd64', 'windows/arm64')) {
+        Set-Content -LiteralPath (Join-Path $fixtureRoot "release/$name") -Value "win fixture for $name"
+    }
+    & $publisher -Tag v0.3.0 -Targets @('windows/amd64', 'windows/arm64')
+    Assert-True (-not $global:copilotChatReleaseTest.Release.draft) 'Windows phase must publish immediately.'
+    Assert-True ($global:copilotChatReleaseTest.Release.assets.Count -eq 5) 'Windows phase uploads four Windows packages plus SHA256SUMS.txt.'
+
+    Remove-Item -LiteralPath (Join-Path $fixtureRoot 'release') -Recurse -Force
+    New-Item -ItemType Directory -Path (Join-Path $fixtureRoot 'release') | Out-Null
+    foreach ($name in Get-ReleaseAssetNames -Version '0.3.0' -Targets @('darwin/arm64', 'darwin/amd64')) {
+        Set-Content -LiteralPath (Join-Path $fixtureRoot "release/$name") -Value "mac fixture for $name"
+    }
+    & $publisher -Tag v0.3.0 -Append -Targets @('darwin/arm64', 'darwin/amd64')
+    Assert-True (-not $global:copilotChatReleaseTest.Release.draft) 'Appended release must stay published.'
+    Assert-True ($global:copilotChatReleaseTest.Release.assets.Count -eq 9) 'Combined release must contain all Windows and macOS packages plus SHA256SUMS.txt.'
+    $mergedChecksums = [Text.Encoding]::UTF8.GetString($global:copilotChatReleaseTest.UploadedContent['SHA256SUMS.txt'])
+    foreach ($name in Get-ReleaseAssetNames '0.3.0') {
+        Assert-True ($mergedChecksums.Contains("  $name")) "Merged SHA256SUMS.txt must include $name."
+    }
+    Write-Host 'PASS: two-phase Windows publish followed by macOS append preserves assets and merges SHA256SUMS.txt'
+
+    Reset-TestState
+    Assert-Throws { & $publisher -Tag v0.3.0 -Append -Targets @('darwin/arm64', 'darwin/amd64') } '*does not exist; cannot append*'
+    Assert-NoPublicMutation
+    Write-Host 'PASS: append rejects a missing release before uploading'
 } finally {
     $env:GITHUB_REPOSITORY = $savedRepository
     $env:GITHUB_SHA = $savedSHA

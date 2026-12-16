@@ -121,8 +121,16 @@ function Get-GitHubRelease {
 }
 
 function Get-ReleaseAssetNames {
-    param([Parameter(Mandatory)][string]$Version, [object]$Config = $null)
-    foreach ($platform in Get-ReleasePlatforms $Version) {
+    param([Parameter(Mandatory)][string]$Version, [object]$Config = $null, [string[]]$Targets = @())
+    $platforms = @(Get-ReleasePlatforms $Version)
+    if ($Targets.Count -gt 0) {
+        $available = @($platforms | ForEach-Object { $_.platform })
+        foreach ($target in $Targets) {
+            if ($available -cnotcontains $target) { throw "Unsupported release target for $Version`: $target" }
+        }
+        $platforms = @($platforms | Where-Object { $Targets -contains $_.platform })
+    }
+    foreach ($platform in $platforms) {
         "copilotchat-$Version-$($platform.id).zip"
         if ($platform.platform.StartsWith('windows/')) {
             "copilotchat-$Version-$($platform.id)-setup.exe"
@@ -131,7 +139,8 @@ function Get-ReleaseAssetNames {
         }
     }
     if ($null -ne $Config) {
-        foreach ($asset in Get-ReleaseUpdateAssets $Config) {
+        $updateTargets = @($platforms | ForEach-Object { $_.platform.Replace('/', '-') })
+        foreach ($asset in Get-ReleaseUpdateAssets -Config $Config -Targets $updateTargets) {
             $asset.Archive
             $asset.Manifest
         }
