@@ -60,6 +60,12 @@ func agentInfo(agent string) agentMeta {
 			instructions: "Merge Copilot Chat providers and models into providers.json while keeping unrelated providers. OpenAI and chat-completions-only models use the OpenAI protocol; other models use the Anthropic protocol. Restart Copilot CLI, then choose a model with /model or --model.",
 			restart:      "Restart GitHub Copilot CLI to use this configuration.",
 		}
+	case agentconfig.PiAgent:
+		return agentMeta{
+			file:         "~/.pi/agent/models.json",
+			instructions: "Merge the copilot-chat provider into models.json while keeping unrelated providers. Open /model in Pi to reload, or start with pi --provider copilot-chat --model <id>.",
+			restart:      "Open /model in Pi (or restart Pi) to use this configuration.",
+		}
 	default:
 		return agentMeta{
 			file:         "~/.claude/settings.json",
@@ -266,7 +272,7 @@ func (a *app) llmGatewaySettings(c *ui.Context) {
 func (a *app) agentConfigurationSettings(c *ui.Context, p *store.ForwardProfile) {
 	s, t := &a.agentSetup, c.Theme()
 	agent := p.Agent
-	if agent != agentconfig.Codex && agent != agentconfig.ClaudeDesktop && agent != agentconfig.CopilotCLI {
+	if agent != agentconfig.Codex && agent != agentconfig.ClaudeDesktop && agent != agentconfig.CopilotCLI && agent != agentconfig.PiAgent {
 		agent = agentconfig.ClaudeCode
 	}
 	models := a.agentModels(p, agent)
@@ -279,6 +285,7 @@ func (a *app) agentConfigurationSettings(c *ui.Context, p *store.ForwardProfile)
 					{agentconfig.ClaudeDesktop, "Claude Desktop"},
 					{agentconfig.Codex, "Codex"},
 					{agentconfig.CopilotCLI, "Copilot CLI"},
+					{agentconfig.PiAgent, "Pi Agent"},
 				} {
 					b := ui.ButtonBase(c.Key("agent-"+item.id)).Padding(5, 10).Radius(4).Label(item.id).OnClick(func() { p.Agent = item.id; s.notice = ""; a.saveSettings() })
 					if item.id == agent {

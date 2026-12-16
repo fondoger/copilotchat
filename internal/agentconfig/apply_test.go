@@ -342,7 +342,7 @@ copilot_chat = { name = "Old" }
 }
 
 func TestApplyRejectsMalformedExistingFiles(t *testing.T) {
-	for _, agent := range []string{ClaudeCode, ClaudeDesktop, Codex, CopilotCLI} {
+	for _, agent := range []string{ClaudeCode, ClaudeDesktop, Codex, CopilotCLI, PiAgent} {
 		t.Run(agent, func(t *testing.T) {
 			dir := t.TempDir()
 			path, original := filepath.Join(dir, "settings.json"), "{invalid"
@@ -352,6 +352,8 @@ func TestApplyRejectsMalformedExistingFiles(t *testing.T) {
 				path, original = filepath.Join(dir, "config.toml"), "model = [broken"
 			} else if agent == CopilotCLI {
 				path = filepath.Join(dir, "providers.json")
+			} else if agent == PiAgent {
+				path = filepath.Join(dir, "models.json")
 			}
 			fixtureFile(t, path, original)
 			var err error
@@ -364,6 +366,8 @@ func TestApplyRejectsMalformedExistingFiles(t *testing.T) {
 				_, err = applyCodex(path, generatedApplyConfig(t, agent))
 			case CopilotCLI:
 				_, err = applyCopilotCLI(path, generatedApplyConfig(t, agent))
+			case PiAgent:
+				_, err = applyPiAgent(path, generatedApplyConfig(t, agent))
 			}
 			if err == nil || string(readFixture(t, path)) != original {
 				t.Fatal("malformed configuration was overwritten", err)
