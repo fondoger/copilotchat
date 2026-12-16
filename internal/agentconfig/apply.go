@@ -44,6 +44,8 @@ func Apply(agent, config string) (ApplyResult, error) {
 		return applyClaudeDesktop(filepath.Join(root, "Claude-3p", "configLibrary"), []byte(config))
 	case Codex:
 		return applyCodex(filepath.Join(home, ".codex", "config.toml"), []byte(config))
+	case CopilotCLI:
+		return applyCopilotCLI(copilotCLIProvidersPath(home), []byte(config))
 	default:
 		return ApplyResult{}, errors.New("select a supported agent")
 	}

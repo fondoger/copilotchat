@@ -136,6 +136,12 @@ func TestAgentSetupSelectionAndProtocols(t *testing.T) {
 	}
 	settingsClick(t, tester, "Configuration")
 	agentSetupScreenshot(t, tester, "agent-setup-codex")
+	settingsClick(t, tester, agentconfig.CopilotCLI)
+	configText, configErr = a.agentConfiguration(a.selectedForwardProfile(), agentconfig.CopilotCLI)
+	if configErr != nil || !tester.HasText("~/.copilot/providers.json") || !strings.Contains(configText, `"type": "openai"`) || !strings.Contains(configText, `"type": "anthropic"`) {
+		t.Fatal("Copilot CLI configuration missing expected providers", configText, configErr)
+	}
+	settingsClick(t, tester, agentconfig.Codex)
 	a.providers[store.DefaultProviderID].models = a.providers[store.DefaultProviderID].models[:1]
 	tester.Frame()
 	if _, ok := tester.Find("Generated agent configuration"); ok {

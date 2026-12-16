@@ -39,6 +39,9 @@ func Compatible(model provider.Model, agent string) bool {
 	switch agent {
 	case ClaudeCode, ClaudeDesktop, Codex:
 		return hasEndpoint(model, "/v1/messages") || hasEndpoint(model, "/responses") || hasEndpoint(model, "/interactions")
+	case CopilotCLI:
+		_, ok := copilotCLIProviderFor(model)
+		return ok
 	default:
 		return false
 	}
@@ -52,7 +55,7 @@ func hasEndpoint(model provider.Model, endpoint string) bool {
 }
 
 func Generate(o Options) (string, error) {
-	if o.Agent != ClaudeCode && o.Agent != ClaudeDesktop && o.Agent != Codex {
+	if o.Agent != ClaudeCode && o.Agent != ClaudeDesktop && o.Agent != Codex && o.Agent != CopilotCLI {
 		return "", errors.New("select a supported agent")
 	}
 	if o.Agent == Codex && (o.Model.ID == "" || !Compatible(o.Model, o.Agent)) {
@@ -148,6 +151,9 @@ func Generate(o Options) (string, error) {
 		}
 		data, err := json.MarshalIndent(config, "", "  ")
 		return string(data) + "\n", err
+	}
+	if o.Agent == CopilotCLI {
+		return generateCopilotCLI(o)
 	}
 	if o.CatalogPath == "" {
 		return "", errors.New("local Codex model catalog is unavailable")
