@@ -91,6 +91,8 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 			delete(fn, "strict")
 			fn["type"] = "function"
 			tools = append(tools, fn)
+		case "web_search", "web_search_preview":
+			continue
 		default:
 			return fail(fmt.Errorf("Responses tool %q is not supported by the Interactions bridge", kind))
 		}
@@ -103,6 +105,13 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 				return fail(err)
 			}
 			genConfig["tool_choice"] = mapped
+		}
+	} else if choice := src["tool_choice"]; choice != nil {
+		if s, ok := choice.(string); !ok || (s != "auto" && s != "none") {
+			if _, err := mapResponsesInteractionsToolChoice(choice, names); err != nil {
+				return fail(err)
+			}
+			return fail(errors.New("tool_choice requires at least one supported tool"))
 		}
 	}
 
@@ -294,6 +303,9 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 			}
 			steps = append(steps, step)
 
+		case "web_search_call":
+			continue
+
 		default:
 			return fail(fmt.Errorf("Responses input item %q is not supported by the Interactions bridge", kind))
 		}
@@ -336,6 +348,8 @@ func mapResponsesInteractionsToolChoice(choice any, names map[string]bool) (any,
 			return nil, errors.New("tool_choice names an undeclared tool")
 		}
 		return object{"allowed_tools": object{"mode": "any", "tools": []string{name}}}, nil
+	case "web_search", "web_search_preview":
+		return nil, fmt.Errorf("tool_choice %q is not supported by the Interactions bridge", kind)
 	case "allowed_tools":
 		mode := text(c["mode"])
 		switch mode {
@@ -350,6 +364,9 @@ func mapResponsesInteractionsToolChoice(choice any, names map[string]bool) (any,
 		for _, raw := range array(c["tools"]) {
 			t := obj(raw)
 			tk, name := text(t["type"]), text(t["name"])
+			if tk == "web_search" || tk == "web_search_preview" {
+				continue
+			}
 			if (tk != "function" && tk != "custom") || !names[name] {
 				return nil, errors.New("tool_choice names an undeclared tool")
 			}

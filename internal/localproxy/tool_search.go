@@ -341,8 +341,10 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 		}
 		delete(t, "defer_loading")
 		alias := text(t["name"])
-		available[alias] = true
-		directNames[alias] = true
+		if alias != "" {
+			available[alias] = true
+			directNames[alias] = true
+		}
 		if !seen[d.id] {
 			tools = append(tools, t)
 			seen[d.id] = true

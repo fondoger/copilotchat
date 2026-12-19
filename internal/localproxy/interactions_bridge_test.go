@@ -854,3 +854,75 @@ func TestResponsesInteractionsLiftsLeadingDeveloperInstructionOnly(t *testing.T)
 		t.Fatalf("expected mid-turn developer kept in input[], got: %v", steps[1])
 	}
 }
+
+func TestResponsesInteractionsDropsOptionalWebSearchAndRejectsForced(t *testing.T) {
+	model := provider.Model{ID: "gemini-4-neon", Endpoint: "/interactions", Tools: true}
+
+	// Codex/loomi attaches web_search alongside client tools (including tool_search + namespace) with tool_choice: auto.
+	body := []byte(`{
+		"model": "gemini-4-neon",
+		"stream": true,
+		"tool_choice": "auto",
+		"tools": [
+			{"type": "function", "name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}},
+			{"type": "tool_search", "execution": "client", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
+			{"type": "web_search", "external_web_access": true},
+			{"type": "web_search_preview"}
+		],
+		"input": [
+			{"type": "message", "role": "user", "content": "Check the docs"},
+			{"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "search", "query": "go"}},
+			{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]},
+			{"type": "message", "role": "user", "content": "Now read main.go"}
+		]
+	}`)
+	enc, _, _, err := responsesToInteractionsRequest(body, model)
+	if err != nil {
+		t.Fatalf("expected optional web_search and web_search_call history to be ignored, got error: %v", err)
+	}
+	req := parsed(t, string(enc))
+	tools := array(req["tools"])
+	if len(tools) != 3 { // read_file + lowered tool_search + invoke_deferred_tool trampoline
+		t.Fatalf("expected 3 function tools after dropping web_search, got %d: %v", len(tools), tools)
+	}
+	for _, raw := range tools {
+		if text(obj(raw)["type"]) != "function" {
+			t.Fatalf("unexpected non-function tool in Interactions request: %v", raw)
+		}
+	}
+
+	// allowed_tools containing web_search alongside a function tool keeps the function tool.
+	allowedMixed := []byte(`{
+		"model": "gemini-4-neon",
+		"tools": [
+			{"type": "function", "name": "read_file", "parameters": {"type": "object"}},
+			{"type": "web_search"}
+		],
+		"tool_choice": {"type": "allowed_tools", "mode": "required", "tools": [{"type": "web_search"}, {"type": "function", "name": "read_file"}]},
+		"input": "hi"
+	}`)
+	enc, _, _, err = responsesToInteractionsRequest(allowedMixed, model)
+	if err != nil {
+		t.Fatalf("allowed_tools with function + web_search failed: %v", err)
+	}
+	choice := obj(obj(obj(parsed(t, string(enc))["generation_config"])["tool_choice"])["allowed_tools"])
+	if len(array(choice["tools"])) != 1 || text(array(choice["tools"])[0]) != "read_file" {
+		t.Fatalf("unexpected allowed_tools after filtering web_search: %v", choice)
+	}
+
+	// Explicit forced web_search or required with no remaining tools must fail.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"forced-web_search", `{"model":"gemini-4-neon","tools":[{"type":"web_search"},{"type":"function","name":"f","parameters":{"type":"object"}}],"tool_choice":{"type":"web_search"},"input":"hi"}`},
+		{"forced-web_search-only", `{"model":"gemini-4-neon","tools":[{"type":"web_search"}],"tool_choice":{"type":"web_search"},"input":"hi"}`},
+		{"required-only-web_search", `{"model":"gemini-4-neon","tools":[{"type":"web_search"}],"tool_choice":"required","input":"hi"}`},
+		{"allowed-only-web_search", `{"model":"gemini-4-neon","tools":[{"type":"web_search"},{"type":"function","name":"f","parameters":{"type":"object"}}],"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"web_search"}]},"input":"hi"}`},
+	} {
+		if _, _, _, err := responsesToInteractionsRequest([]byte(tc.body), model); err == nil {
+			t.Errorf("%s: expected error, got nil", tc.name)
+		}
+	}
+}
+
