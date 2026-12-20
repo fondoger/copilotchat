@@ -395,7 +395,22 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 		body = normalizeDesktopEffort(body, model.Model)
 	}
 	stream := envelope.Stream
-	if converted && !countTokens {
+	var fallbackSearcher provider.WebSearcher
+	var fallbackPrep responsesWebSearchPrep
+	if endpoint == "/responses" && !provider.SupportsNativeSearch(model.Model) {
+		if searcher, ok := target.Client.(provider.WebSearcher); ok {
+			fallbackPrep, err = prepareResponsesWebSearchFallback(body)
+			if err != nil {
+				apiError(w, 400, err.Error())
+				return
+			}
+			body = fallbackPrep.body
+			if fallbackPrep.active {
+				fallbackSearcher = searcher
+			}
+		}
+	}
+	if !fallbackPrep.active && converted && !countTokens {
 		if convertedToInteractions {
 			body, stream, interactionsTrampoline, err = messagesToInteractionsRequest(body, model.Model)
 			if err != nil {
@@ -412,7 +427,7 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 			endpoint = "/responses"
 		}
 	}
-	if reverse {
+	if !fallbackPrep.active && reverse {
 		if reverseToInteractions {
 			body, stream, bridge, err = responsesToInteractionsRequest(body, model.Model)
 			if err != nil {
@@ -429,7 +444,7 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 			endpoint = "/v1/messages"
 		}
 	}
-	if protocol == "/responses" && !reverse {
+	if !fallbackPrep.active && protocol == "/responses" && !reverse {
 		fields, decodeErr := decodeObject(body)
 		if decodeErr != nil {
 			apiError(w, 400, decodeErr.Error())
@@ -491,6 +506,27 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 	defer stopProfile()
 	// Remove the upload deadline before waiting on a long-running model stream.
 	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+	if fallbackPrep.active {
+		query := url.Values{}
+		if !reverse {
+			if beta := r.URL.Query().Get("beta"); beta == "true" {
+				query.Set("beta", beta)
+			}
+		}
+		s.serveResponsesWebSearchFallback(w, responsesRoundParams{
+			ctx:           ctx,
+			reqHeader:     r.Header,
+			rawQuery:      query.Encode(),
+			envelopeModel: envelope.Model,
+			model:         model,
+			target:        target,
+			profileID:     profileID,
+			desktop:       desktop,
+			vision:        vision,
+			agent:         agent,
+		}, fallbackPrep, fallbackSearcher, stream)
+		return
+	}
 	if countTokens {
 		target.writeCountTokens(w, r, ctx, model.Model, provider.RawRequest{Body: body, Header: r.Header,
 			ConversationID: conversationID(profileID+":"+model.ProviderID, r.Header), AgentInitiated: agent, Vision: vision})
