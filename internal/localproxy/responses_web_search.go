@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -258,18 +257,6 @@ func resetForcedWebSearchToolChoice(src object, syntheticName string) {
 	}
 }
 
-type responsesRoundParams struct {
-	ctx           context.Context
-	reqHeader     http.Header
-	rawQuery      string
-	envelopeModel string
-	model         Model
-	target        *entry
-	profileID     string
-	vision        bool
-	agent         bool
-}
-
 type responsesUsageTotals struct {
 	inputTokens     int
 	outputTokens    int
@@ -430,7 +417,7 @@ func executeWebSearches(ctx context.Context, searcher provider.WebSearcher, call
 
 type webSearchFallbackState struct {
 	w            http.ResponseWriter
-	params       responsesRoundParams
+	call         apiCall
 	prep         responsesWebSearchPrep
 	searcher     provider.WebSearcher
 	emitter      *responsesEmitter
@@ -439,14 +426,14 @@ type webSearchFallbackState struct {
 	finalRespID  string
 }
 
-func (s *Server) serveResponsesWebSearchFallback(w http.ResponseWriter, params responsesRoundParams, prep responsesWebSearchPrep, searcher provider.WebSearcher, stream bool) {
+func (s *Server) serveResponsesWebSearchFallback(w http.ResponseWriter, call apiCall, prep responsesWebSearchPrep, searcher provider.WebSearcher) {
 	w.Header().Set("Cache-Control", "no-store")
 	state := &webSearchFallbackState{
 		w:            w,
-		params:       params,
+		call:         call,
 		prep:         prep,
 		searcher:     searcher,
-		emitter:      &responsesEmitter{w: w, model: params.envelopeModel, streaming: stream},
+		emitter:      &responsesEmitter{w: w, model: call.envelopeModel, streaming: call.stream},
 		clientOutput: []any{},
 	}
 
@@ -459,16 +446,16 @@ func (s *Server) serveResponsesWebSearchFallback(w http.ResponseWriter, params r
 			failResponsesFallback(w, state.emitter, http.StatusInternalServerError, "Failed to encode fallback search request.")
 			return
 		}
-		roundParams := params
+		roundCall := call
 		if round > 0 {
-			roundParams.agent = true
+			roundCall.agent = true
 		}
 
 		var done bool
-		if !stream {
-			done = s.runNonStreamingSearchRound(state, round, roundParams, roundBody)
+		if !call.stream {
+			done = s.runNonStreamingSearchRound(state, round, roundCall, roundBody)
 		} else {
-			done = s.runStreamingSearchRound(state, round, roundParams, roundBody)
+			done = s.runStreamingSearchRound(state, round, roundCall, roundBody)
 		}
 		if done {
 			return
@@ -478,9 +465,9 @@ func (s *Server) serveResponsesWebSearchFallback(w http.ResponseWriter, params r
 	failResponsesFallback(w, state.emitter, http.StatusBadGateway, "Model exceeded maximum fallback web search rounds.")
 }
 
-func (s *Server) runNonStreamingSearchRound(st *webSearchFallbackState, round int, roundParams responsesRoundParams, roundBody []byte) bool {
+func (s *Server) runNonStreamingSearchRound(st *webSearchFallbackState, round int, roundCall apiCall, roundBody []byte) bool {
 	rec := newResponseRecorder()
-	s.executeSingleResponsesRound(rec, roundParams, roundBody, false)
+	s.executeSingleResponsesRound(rec, roundCall, roundBody, false)
 	if rec.status >= 400 {
 		if round == 0 {
 			rec.writeTo(st.w)
@@ -527,7 +514,7 @@ func (s *Server) runNonStreamingSearchRound(st *webSearchFallbackState, round in
 		return false
 	}
 
-	outcomes := executeWebSearches(st.params.ctx, st.searcher, searchCalls)
+	outcomes := executeWebSearches(st.call.ctx, st.searcher, searchCalls)
 	outcomeByCallID := make(map[string]searchCallOutcome, len(outcomes))
 	for _, out := range outcomes {
 		outcomeByCallID[out.req.callID] = out
@@ -560,9 +547,9 @@ func (s *Server) runNonStreamingSearchRound(st *webSearchFallbackState, round in
 	return false
 }
 
-func (s *Server) runStreamingSearchRound(st *webSearchFallbackState, round int, roundParams responsesRoundParams, roundBody []byte) bool {
+func (s *Server) runStreamingSearchRound(st *webSearchFallbackState, round int, roundCall apiCall, roundBody []byte) bool {
 	interceptor := newSSERoundInterceptor(st.emitter, &st.clientOutput, &st.finalRespID, st.prep.syntheticName, round == 0)
-	s.executeSingleResponsesRound(interceptor, roundParams, roundBody, true)
+	s.executeSingleResponsesRound(interceptor, roundCall, roundBody, true)
 	interceptor.flushPending()
 
 	if interceptor.status >= 400 {
@@ -613,7 +600,7 @@ func (s *Server) runStreamingSearchRound(st *webSearchFallbackState, round int, 
 			"id":                 st.emitter.id,
 			"object":             "response",
 			"created_at":         0,
-			"model":              st.params.envelopeModel,
+			"model":              st.call.envelopeModel,
 			"status":             status,
 			"output":             st.clientOutput,
 			"error":              nil,
@@ -671,7 +658,7 @@ func (s *Server) runStreamingSearchRound(st *webSearchFallbackState, round int, 
 		})
 	}
 
-	outcomes := executeWebSearches(st.params.ctx, st.searcher, calls)
+	outcomes := executeWebSearches(st.call.ctx, st.searcher, calls)
 	outcomeByCallID := make(map[string]searchCallOutcome, len(outcomes))
 	for _, out := range outcomes {
 		outcomeByCallID[out.req.callID] = out
@@ -1111,88 +1098,4 @@ func (s *sseRoundInterceptor) handleEvent(ev object) {
 			}
 		}
 	}
-}
-
-func (s *Server) executeSingleResponsesRound(w http.ResponseWriter, params responsesRoundParams, body []byte, stream bool) {
-	endpoint := "/responses"
-	reverse := !supports(params.model.Model, "/responses")
-	reverseToInteractions := reverse && !supports(params.model.Model, "/v1/messages")
-
-	var bridge *responsesBridge
-	var toolSearch *toolSearchContext
-	var err error
-	if reverse {
-		if reverseToInteractions {
-			body, stream, bridge, err = responsesToInteractionsRequest(body, params.model.Model)
-			if err != nil {
-				writeResponsesError(w, 400, err.Error())
-				return
-			}
-			endpoint = "/interactions"
-		} else {
-			body, stream, bridge, err = responsesToMessages(body, params.model.Model)
-			if err != nil {
-				writeResponsesError(w, 400, err.Error())
-				return
-			}
-			endpoint = "/v1/messages"
-		}
-	} else {
-		fields, decodeErr := decodeObject(body)
-		if decodeErr != nil {
-			writeResponsesError(w, 400, decodeErr.Error())
-			return
-		}
-		toolSearch, err = normalizeResponsesTools(fields, toolSearchOptions{native: usesNativeToolSearch(params.model.Model.ID)})
-		if err != nil {
-			writeResponsesError(w, 400, err.Error())
-			return
-		}
-		if toolSearch != nil {
-			body, err = json.Marshal(fields)
-			if err != nil {
-				writeResponsesError(w, 400, err.Error())
-				return
-			}
-		}
-	}
-
-	header := params.reqHeader
-	if reverse {
-		header = params.reqHeader.Clone()
-		header.Del("Anthropic-Version")
-		header.Del("Anthropic-Beta")
-		header.Del("OpenAI-Beta")
-	}
-
-	response := forwardUpstream(params.ctx, w, params.target, params.model.ProviderID, provider.RawRequest{
-		Endpoint:       endpoint,
-		RawQuery:       params.rawQuery,
-		Body:           body,
-		Header:         header,
-		ConversationID: conversationID(params.profileID+":"+params.model.ProviderID, params.reqHeader),
-		AgentInitiated: params.agent,
-		Vision:         params.vision,
-		Stream:         stream,
-	}, writeResponsesError)
-	if response == nil {
-		return
-	}
-	defer response.Body.Close()
-
-	if reverse {
-		if reverseToInteractions {
-			writeInteractionsResponsesResponse(w, response, params.envelopeModel, params.model.Model.ID, stream, bridge)
-			return
-		}
-		writeResponsesResponse(w, response, params.envelopeModel, stream, bridge)
-		return
-	}
-	if toolSearch != nil {
-		writeToolSearchResponse(w, response, toolSearch)
-		return
-	}
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(response.StatusCode)
-	_, _ = io.Copy(w, response.Body)
 }
