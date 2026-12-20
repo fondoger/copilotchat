@@ -790,7 +790,7 @@ func conversationID(id string, h http.Header) string {
 func writeModels(w http.ResponseWriter, models []Model) {
 	data := []map[string]any{}
 	for _, model := range models {
-		data = append(data, map[string]any{"id": model.ID, "type": "model", "object": "model", "display_name": model.ID, "name": model.ID, "owned_by": "copilot-chat"})
+		data = append(data, map[string]any{"id": model.ID, "type": "model", "object": "model", "display_name": modelDisplayName(model), "name": model.ID, "owned_by": "copilot-chat"})
 	}
 	result := map[string]any{"data": data, "object": "list", "has_more": false, "first_id": nil, "last_id": nil}
 	if len(data) > 0 {

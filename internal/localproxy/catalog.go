@@ -35,7 +35,7 @@ func CodexCatalog(models []Model) []byte {
 			modalities = append(modalities, "image")
 		}
 		row := map[string]any{
-			"id": model.ID, "name": model.ID, "slug": model.ID, "display_name": model.ID,
+			"id": model.ID, "name": model.ID, "slug": model.ID, "display_name": modelDisplayName(model),
 			"description": "", "supported_reasoning_levels": efforts,
 			"shell_type": "shell_command", "visibility": "list", "supported_in_api": true,
 			"priority": len(data), "support_verbosity": false,

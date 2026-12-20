@@ -69,6 +69,20 @@ func NameModels(models []Model, providers []ProviderIdentity) []Model {
 	return result
 }
 
+func modelDisplayName(model Model) string {
+	label := model.Model.Name
+	if label == "" {
+		label = model.Model.ID
+	}
+	if label == "" {
+		label = model.ID
+	}
+	if model.ProviderName != "" {
+		label += " (" + model.ProviderName + ")"
+	}
+	return label
+}
+
 func supportsMessages(m provider.Model) bool {
 	return supports(m, "/v1/messages") || supports(m, "/responses") || supports(m, "/interactions")
 }

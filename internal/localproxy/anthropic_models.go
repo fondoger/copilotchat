@@ -137,13 +137,7 @@ func anthropicCapabilities(model Model, fallbackWebSearch bool) object {
 
 func anthropicModel(model Model, fallbackWebSearch bool) object {
 	m := model.Model
-	label := m.Name
-	if label == "" {
-		label = m.ID
-	}
-	if model.ProviderName != "" {
-		label += " (" + model.ProviderName + ")"
-	}
+	label := modelDisplayName(model)
 	var line any
 	if family := claudeModelLine(m.ID); family != "" {
 		line = family

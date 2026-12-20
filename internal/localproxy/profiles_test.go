@@ -57,11 +57,11 @@ func TestProfileCatalogsAndAliasRouting(t *testing.T) {
 			t.Fatal(catalog)
 		}
 		for i, model := range catalog.Data {
-			name, display := aliases[i], aliases[i]
+			name := aliases[i]
 			if strings.HasSuffix(path, "/v1/models") {
-				name, display = "", m.Name
+				name = ""
 			}
-			if model.ID != aliases[i] || model.Name != name || model.DisplayName != display {
+			if model.ID != aliases[i] || model.Name != name || model.DisplayName != m.Name {
 				t.Fatal("catalog leaked upstream identity", model)
 			}
 		}
@@ -74,7 +74,7 @@ func TestProfileCatalogsAndAliasRouting(t *testing.T) {
 			Instructions string `json:"base_instructions"`
 		}
 	}
-	if json.NewDecoder(res.Body).Decode(&native) != nil || len(native.Models) != 2 || native.Models[1].Slug != "gpt-5.5 (2)" || native.Models[1].DisplayName != native.Models[1].Slug || native.Models[1].Name != native.Models[1].Slug || native.Models[0].Instructions == "" {
+	if json.NewDecoder(res.Body).Decode(&native) != nil || len(native.Models) != 2 || native.Models[1].Slug != "gpt-5.5 (2)" || native.Models[1].DisplayName != m.Name || native.Models[1].Name != native.Models[1].Slug || native.Models[0].Instructions == "" {
 		t.Fatal("invalid Codex catalog", native)
 	}
 	body := `{"model":"claude-work (2)","messages":[{"role":"user","content":"claude-work (2)"}],"system":[{"type":"text","text":"stable prefix","cache_control":{"type":"ephemeral"}}],"thinking":{"type":"adaptive"},"future":{"large_integer":9007199254740993}}`
