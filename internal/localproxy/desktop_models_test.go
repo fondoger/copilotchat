@@ -50,7 +50,7 @@ func TestClaudeDesktopCatalogPreservesCapabilities(t *testing.T) {
 	models := []Model{{ProviderID: "account", ID: "github-copilot/gpt-fixture", ProviderName: "Work",
 		Model: provider.Model{ID: "gpt-fixture", Name: "GPT Fixture", Endpoint: "/responses", ContextWindow: 400000, ThinkingEfforts: []string{"low", "high", "xhigh"}}}}
 	w := httptest.NewRecorder()
-	writeAnthropicModels(w, httptest.NewRequest("GET", "/v1/models", nil), models, true)
+	writeAnthropicModels(w, httptest.NewRequest("GET", "/v1/models", nil), models, true, nil)
 	var page struct {
 		Data []object `json:"data"`
 	}
