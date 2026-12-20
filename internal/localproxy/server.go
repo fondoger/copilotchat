@@ -513,20 +513,19 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 				query.Set("beta", beta)
 			}
 		}
-		s.serveResponsesWebSearchFallback(w, responsesRoundParams{
-			ctx:           ctx,
-			reqHeader:     r.Header,
-			rawQuery:      query.Encode(),
-			envelopeModel: envelope.Model,
-			model:         model,
-			target:        target,
-			profileID:     profileID,
-			desktop:       desktop,
-			vision:        vision,
-			agent:         agent,
-		}, fallbackPrep, fallbackSearcher, stream)
-		return
-	}
+			s.serveResponsesWebSearchFallback(w, responsesRoundParams{
+				ctx:           ctx,
+				reqHeader:     r.Header,
+				rawQuery:      query.Encode(),
+				envelopeModel: envelope.Model,
+				model:         model,
+				target:        target,
+				profileID:     profileID,
+				vision:        vision,
+				agent:         agent,
+			}, fallbackPrep, fallbackSearcher, stream)
+			return
+		}
 	if countTokens {
 		target.writeCountTokens(w, r, ctx, model.Model, provider.RawRequest{Body: body, Header: r.Header,
 			ConversationID: conversationID(profileID+":"+model.ProviderID, r.Header), AgentInitiated: agent, Vision: vision})
@@ -544,33 +543,20 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 	} else if beta := r.URL.Query().Get("beta"); beta == "true" {
 		query.Set("beta", beta)
 	}
-	response, err := target.Client.Forward(ctx, provider.RawRequest{Endpoint: endpoint, RawQuery: query.Encode(), Body: body, Header: header, ConversationID: conversationID(profileID+":"+model.ProviderID, r.Header), AgentInitiated: agent, Vision: vision, Stream: stream})
-	if err != nil {
-		status, kind := http.StatusBadGateway, "transport"
-		message := "Upstream request failed. Check the selected provider's sign-in and connection in Copilot Chat."
-		var networkError net.Error
-		switch {
-		case errors.Is(err, context.Canceled):
-			kind, message = "canceled", "The upstream request was canceled."
-		case errors.Is(err, context.DeadlineExceeded) || errors.As(err, &networkError) && networkError.Timeout():
-			status, kind = http.StatusGatewayTimeout, "timeout"
-			message = "The upstream request timed out. Retry the request."
-		}
-		logUpstreamFailure(ctx, model.ProviderID, endpoint, kind, err)
-		apiError(w, status, message)
+	response := forwardUpstream(ctx, w, target, model.ProviderID, provider.RawRequest{
+		Endpoint:       endpoint,
+		RawQuery:       query.Encode(),
+		Body:           body,
+		Header:         header,
+		ConversationID: conversationID(profileID+":"+model.ProviderID, r.Header),
+		AgentInitiated: agent,
+		Vision:         vision,
+		Stream:         stream,
+	}, apiError)
+	if response == nil {
 		return
 	}
 	defer response.Body.Close()
-	if response.StatusCode >= 300 && response.StatusCode < 400 {
-		apiError(w, 502, "The provider returned an unsupported redirect.")
-		return
-	}
-	for key, values := range response.Header {
-		lower := strings.ToLower(key)
-		if lower == "content-type" || lower == "retry-after" || lower == "request-id" || lower == "x-request-id" || strings.HasPrefix(lower, "anthropic-ratelimit-") || strings.HasPrefix(lower, "x-ratelimit-") {
-			w.Header()[key] = slices.Clone(values)
-		}
-	}
 	if converted {
 		if convertedToInteractions {
 			writeInteractionsMessagesResponse(w, response, envelope.Model, model.Model.ID, stream, interactionsTrampoline)
@@ -610,6 +596,37 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+func forwardUpstream(ctx context.Context, w http.ResponseWriter, target *entry, providerID string, req provider.RawRequest, writeErr func(http.ResponseWriter, int, string)) *http.Response {
+	response, err := target.Client.Forward(ctx, req)
+	if err != nil {
+		status, kind := http.StatusBadGateway, "transport"
+		message := "Upstream request failed. Check the selected provider's sign-in and connection in Copilot Chat."
+		var networkError net.Error
+		switch {
+		case errors.Is(err, context.Canceled):
+			kind, message = "canceled", "The upstream request was canceled."
+		case errors.Is(err, context.DeadlineExceeded) || errors.As(err, &networkError) && networkError.Timeout():
+			status, kind = http.StatusGatewayTimeout, "timeout"
+			message = "The upstream request timed out. Retry the request."
+		}
+		logUpstreamFailure(ctx, providerID, req.Endpoint, kind, err)
+		writeErr(w, status, message)
+		return nil
+	}
+	if response.StatusCode >= 300 && response.StatusCode < 400 {
+		response.Body.Close()
+		writeErr(w, http.StatusBadGateway, "The provider returned an unsupported redirect.")
+		return nil
+	}
+	for key, values := range response.Header {
+		lower := strings.ToLower(key)
+		if lower == "content-type" || lower == "retry-after" || lower == "request-id" || lower == "x-request-id" || strings.HasPrefix(lower, "anthropic-ratelimit-") || strings.HasPrefix(lower, "x-ratelimit-") {
+			w.Header()[key] = slices.Clone(values)
+		}
+	}
+	return response
 }
 
 func supports(m provider.Model, endpoint string) bool {

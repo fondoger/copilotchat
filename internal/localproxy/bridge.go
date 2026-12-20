@@ -191,6 +191,20 @@ func (e *responsesEmitter) emitStart() error {
 	return e.send("response.in_progress", object{"response": e.snapshot("in_progress")})
 }
 
+func (e *responsesEmitter) ensureStarted(id string) error {
+	if e.started {
+		return nil
+	}
+	if id != "" {
+		e.id = id
+	}
+	if e.id == "" {
+		e.id = "resp_" + provider.RequestID()
+	}
+	e.started = true
+	return e.emitStart()
+}
+
 func responsesEmptyPart(refusal bool) object {
 	if refusal {
 		return object{"type": "refusal", "refusal": ""}
@@ -251,7 +265,14 @@ func (e *responsesEmitter) emitToolItem(outIdx int, item object, field, eventPre
 func (e *responsesEmitter) emitOutputItem(outIdx int, item object) error {
 	switch text(item["type"]) {
 	case "message":
-		part := obj(array(item["content"])[0])
+		parts := array(item["content"])
+		if len(parts) == 0 {
+			if err := e.send("response.output_item.added", object{"output_index": outIdx, "item": item}); err != nil {
+				return err
+			}
+			return e.send("response.output_item.done", object{"output_index": outIdx, "item": item})
+		}
+		part := obj(parts[0])
 		isRefusal := text(part["type"]) == "refusal"
 		empty := responsesEmptyPart(isRefusal)
 		initial := object{"type": "message", "id": item["id"], "role": "assistant", "status": "in_progress", "content": []any{empty}}

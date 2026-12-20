@@ -19,7 +19,7 @@ const (
 	defaultWebSearchToolName = "cc_web_search"
 	maxWebSearchRounds       = 5
 	maxWebSearchResultItems  = 10
-	maxWebSearchSnippetChars = 1500
+	maxWebSearchSnippetRunes = 1500
 )
 
 type responsesWebSearchPrep struct {
@@ -40,15 +40,14 @@ func prepareResponsesWebSearchFallback(body []byte) (responsesWebSearchPrep, err
 		return responsesWebSearchPrep{}, err
 	}
 
-	inputChanged := stripOrphanWebSearchCalls(src)
+	inputChanged := stripFallbackWebSearchCalls(src)
 
 	tools := array(src["tools"])
 	hasLiveWebSearch := false
 	usedNames := map[string]bool{}
 	for _, raw := range tools {
 		tool := obj(raw)
-		kind := text(tool["type"])
-		switch kind {
+		switch text(tool["type"]) {
 		case "web_search", "web_search_preview":
 			if tool["external_web_access"] != false {
 				hasLiveWebSearch = true
@@ -139,10 +138,10 @@ func prepareResponsesWebSearchFallback(body []byte) (responsesWebSearchPrep, err
 	}, nil
 }
 
-// stripOrphanWebSearchCalls removes web_search_call items from input that are
-// not claimed by an Anthropic replay envelope. This lets follow-up turns on
-// fallback-search models replay cleanly across /interactions and /v1/messages.
-func stripOrphanWebSearchCalls(src object) bool {
+// stripFallbackWebSearchCalls removes web_search_call items from input so
+// follow-up turns on fallback-search models replay cleanly across /interactions
+// and /v1/messages.
+func stripFallbackWebSearchCalls(src object) bool {
 	items := array(src["input"])
 	if len(items) == 0 {
 		return false
@@ -183,8 +182,7 @@ func rewriteWebSearchToolChoice(src object, syntheticName string) bool {
 		rewritten := make([]any, 0, len(allowed))
 		addedSynthetic := false
 		for _, raw := range allowed {
-			t := obj(raw)
-			tk := text(t["type"])
+			tk := text(obj(raw)["type"])
 			if tk == "web_search" || tk == "web_search_preview" {
 				if !addedSynthetic {
 					rewritten = append(rewritten, object{"type": "function", "name": syntheticName})
@@ -195,7 +193,7 @@ func rewriteWebSearchToolChoice(src object, syntheticName string) bool {
 			rewritten = append(rewritten, raw)
 		}
 		c["tools"] = rewritten
-		return text(c["mode"]) == "required" && len(rewritten) == 1 && addedSynthetic
+		return text(c["mode"]) == "required" && addedSynthetic
 	}
 	return false
 }
@@ -268,7 +266,6 @@ type responsesRoundParams struct {
 	model         Model
 	target        *entry
 	profileID     string
-	desktop       bool
 	vision        bool
 	agent         bool
 }
@@ -317,6 +314,43 @@ type searchCallOutcome struct {
 	err   error
 }
 
+type interceptedItemKind int
+
+const (
+	kindPassthrough interceptedItemKind = iota
+	kindSearchCall
+	kindClientTool
+	kindAnthropicReplay
+)
+
+func classifyItem(item object, syntheticName string) interceptedItemKind {
+	switch text(item["type"]) {
+	case "function_call":
+		if text(item["name"]) == syntheticName {
+			return kindSearchCall
+		}
+		return kindClientTool
+	case "custom_tool_call", "tool_search_call":
+		return kindClientTool
+	case "reasoning":
+		if strings.HasPrefix(text(item["encrypted_content"]), anthropicReplayPrefix) {
+			return kindAnthropicReplay
+		}
+		return kindPassthrough
+	default:
+		return kindPassthrough
+	}
+}
+
+func ensureCallID(item object) string {
+	id := text(item["call_id"])
+	if id == "" {
+		id = "call_" + provider.RequestID()
+		item["call_id"] = id
+	}
+	return id
+}
+
 func parseWebSearchQuery(rawArgs string) string {
 	parsed, err := decodeObject([]byte(rawArgs))
 	if err != nil {
@@ -325,10 +359,21 @@ func parseWebSearchQuery(rawArgs string) string {
 	if q := strings.TrimSpace(text(parsed["query"])); q != "" {
 		return q
 	}
-	if q := strings.TrimSpace(text(parsed["q"])); q != "" {
-		return q
+	return strings.TrimSpace(text(parsed["q"]))
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if len(s) <= maxRunes {
+		return s
 	}
-	return ""
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i] + "..."
+		}
+		count++
+	}
+	return s
 }
 
 func formatWebSearchToolOutput(query string, items []provider.WebSearchItem, err error) string {
@@ -345,14 +390,9 @@ func formatWebSearchToolOutput(query string, items []provider.WebSearchItem, err
 	for _, item := range items[:limit] {
 		snippets := make([]string, 0, len(item.Snippets))
 		for _, s := range item.Snippets {
-			s = strings.TrimSpace(s)
-			if s == "" {
-				continue
+			if s = strings.TrimSpace(s); s != "" {
+				snippets = append(snippets, truncateRunes(s, maxWebSearchSnippetRunes))
 			}
-			if len(s) > maxWebSearchSnippetChars {
-				s = s[:maxWebSearchSnippetChars] + "..."
-			}
-			snippets = append(snippets, s)
 		}
 		entry := object{
 			"title":    item.Title,
@@ -388,42 +428,35 @@ func executeWebSearches(ctx context.Context, searcher provider.WebSearcher, call
 	return outcomes
 }
 
-func isAnthropicReplayItem(item object) bool {
-	return text(item["type"]) == "reasoning" && strings.HasPrefix(text(item["encrypted_content"]), anthropicReplayPrefix)
-}
-
-func isClientToolItem(item object, syntheticName string) bool {
-	switch text(item["type"]) {
-	case "function_call":
-		return text(item["name"]) != syntheticName
-	case "custom_tool_call", "tool_search_call":
-		return true
-	default:
-		return false
-	}
-}
-
-func isSyntheticSearchItem(item object, syntheticName string) bool {
-	return text(item["type"]) == "function_call" && text(item["name"]) == syntheticName
+type webSearchFallbackState struct {
+	w            http.ResponseWriter
+	params       responsesRoundParams
+	prep         responsesWebSearchPrep
+	searcher     provider.WebSearcher
+	emitter      *responsesEmitter
+	clientOutput []any
+	totals       responsesUsageTotals
+	finalRespID  string
 }
 
 func (s *Server) serveResponsesWebSearchFallback(w http.ResponseWriter, params responsesRoundParams, prep responsesWebSearchPrep, searcher provider.WebSearcher, stream bool) {
 	w.Header().Set("Cache-Control", "no-store")
-	src := prep.src
-	var (
-		clientOutput []any
-		totals       responsesUsageTotals
-		emitter      = &responsesEmitter{w: w, model: params.envelopeModel, streaming: stream}
-		finalRespID  string
-	)
+	state := &webSearchFallbackState{
+		w:            w,
+		params:       params,
+		prep:         prep,
+		searcher:     searcher,
+		emitter:      &responsesEmitter{w: w, model: params.envelopeModel, streaming: stream},
+		clientOutput: []any{},
+	}
 
 	for round := 0; round <= maxWebSearchRounds; round++ {
 		if round == maxWebSearchRounds {
-			removeSyntheticWebSearchTool(src, prep.syntheticName)
+			removeSyntheticWebSearchTool(state.prep.src, state.prep.syntheticName)
 		}
-		roundBody, err := json.Marshal(src)
+		roundBody, err := json.Marshal(state.prep.src)
 		if err != nil {
-			failResponsesFallback(w, emitter, http.StatusInternalServerError, "Failed to encode fallback search request.")
+			failResponsesFallback(w, state.emitter, http.StatusInternalServerError, "Failed to encode fallback search request.")
 			return
 		}
 		roundParams := params
@@ -431,234 +464,241 @@ func (s *Server) serveResponsesWebSearchFallback(w http.ResponseWriter, params r
 			roundParams.agent = true
 		}
 
+		var done bool
 		if !stream {
-			rec := newResponseRecorder()
-			s.executeSingleResponsesRound(rec, roundParams, roundBody, false)
-			if rec.status >= 400 {
-				if round == 0 {
-					rec.writeTo(w)
-					return
-				}
-				writeResponsesError(w, rec.status, extractRecorderError(rec))
-				return
-			}
-			respObj, err := decodeObject(rec.body.Bytes())
-			if err != nil {
-				writeResponsesError(w, http.StatusBadGateway, "Upstream returned invalid Responses JSON.")
-				return
-			}
-			if finalRespID == "" {
-				finalRespID = text(respObj["id"])
-			}
-			totals.add(obj(respObj["usage"]))
-			rawOutput := array(respObj["output"])
-
-			var searchCalls []searchCallRequest
-			for _, raw := range rawOutput {
-				item := obj(raw)
-				if isSyntheticSearchItem(item, prep.syntheticName) {
-					callID := text(item["call_id"])
-					if callID == "" {
-						callID = "call_" + provider.RequestID()
-					}
-					searchCalls = append(searchCalls, searchCallRequest{
-						callID: callID,
-						wsID:   "ws_" + callID,
-						query:  parseWebSearchQuery(text(item["arguments"])),
-					})
-				}
-			}
-
-			if len(searchCalls) == 0 {
-				clientOutput = append(clientOutput, rawOutput...)
-				if finalRespID != "" {
-					respObj["id"] = finalRespID
-				}
-				respObj["output"] = clientOutput
-				respObj["usage"] = totals.toObject()
-				writeJSON(w, respObj)
-				return
-			}
-
-			outcomes := executeWebSearches(params.ctx, searcher, searchCalls)
-			outcomeByCallID := make(map[string]searchCallOutcome, len(outcomes))
-			for _, out := range outcomes {
-				outcomeByCallID[out.req.callID] = out
-			}
-
-			for _, raw := range rawOutput {
-				item := obj(raw)
-				switch {
-				case isSyntheticSearchItem(item, prep.syntheticName):
-					out := outcomeByCallID[text(item["call_id"])]
-					status := "completed"
-					if out.err != nil {
-						status = "failed"
-					}
-					clientOutput = append(clientOutput, object{
-						"type":   "web_search_call",
-						"id":     out.req.wsID,
-						"status": status,
-						"action": object{"type": "search", "query": out.req.query},
-					})
-				case isAnthropicReplayItem(item), isClientToolItem(item, prep.syntheticName):
-					continue
-				default:
-					clientOutput = append(clientOutput, item)
-				}
-			}
-
-			appendContinuationInput(src, rawOutput, prep.syntheticName, outcomeByCallID)
-			if prep.forcedSearch {
-				resetForcedWebSearchToolChoice(src, prep.syntheticName)
-			}
-			continue
+			done = s.runNonStreamingSearchRound(state, round, roundParams, roundBody)
+		} else {
+			done = s.runStreamingSearchRound(state, round, roundParams, roundBody)
 		}
-
-		// Streaming round.
-		interceptor := newSSERoundInterceptor(w, emitter, &clientOutput, &finalRespID, prep.syntheticName, round == 0)
-		s.executeSingleResponsesRound(interceptor, roundParams, roundBody, true)
-		interceptor.flushPending()
-
-		if interceptor.status >= 400 {
-			if round == 0 && !emitter.started {
-				interceptor.writeErrorTo(w)
-				return
-			}
-			failResponsesFallback(w, emitter, interceptor.status, interceptor.errorMessage())
+		if done {
 			return
 		}
-		if interceptor.roundErr != nil {
-			failResponsesFallback(w, emitter, http.StatusBadGateway, interceptor.roundErr.Error())
-			return
-		}
-		if !interceptor.completed {
-			failResponsesFallback(w, emitter, http.StatusBadGateway, "Upstream stream ended before response.completed")
-			return
-		}
-		totals.add(interceptor.usage)
+	}
 
-		if len(interceptor.searchCalls) == 0 {
-			for _, item := range interceptor.clientTools {
-				outIdx := len(clientOutput)
-				clientOutput = append(clientOutput, item)
-				if err := emitter.emitOutputItem(outIdx, item); err != nil {
-					return
-				}
-			}
-			for _, item := range interceptor.anthropicReplays {
-				outIdx := len(clientOutput)
-				clientOutput = append(clientOutput, item)
-				if err := emitter.emitOutputItem(outIdx, item); err != nil {
-					return
-				}
-			}
-			if !emitter.started {
-				if finalRespID == "" {
-					finalRespID = "resp_" + provider.RequestID()
-				}
-				emitter.id = finalRespID
-				emitter.started = true
-				if err := emitter.emitStart(); err != nil {
-					return
-				}
-			}
-			status := interceptor.respStatus
-			if status == "" {
-				status = "completed"
-			}
-			eventType := "response.completed"
-			if status == "incomplete" {
-				eventType = "response.incomplete"
-			}
-			finalResp := object{
-				"id":                 emitter.id,
-				"object":             "response",
-				"created_at":         0,
-				"model":              params.envelopeModel,
-				"status":             status,
-				"output":             clientOutput,
-				"error":              nil,
-				"incomplete_details": interceptor.incomplete,
-				"usage":              totals.toObject(),
-			}
-			_ = emitter.send(eventType, object{"response": finalResp})
-			return
-		}
+	failResponsesFallback(w, state.emitter, http.StatusBadGateway, "Model exceeded maximum fallback web search rounds.")
+}
 
-		// Emit web_search_call in_progress + searching events before executing searches.
-		if !emitter.started {
-			if finalRespID == "" {
-				finalRespID = "resp_" + provider.RequestID()
-			}
-			emitter.id = finalRespID
-			emitter.started = true
-			if err := emitter.emitStart(); err != nil {
-				return
-			}
+func (s *Server) runNonStreamingSearchRound(st *webSearchFallbackState, round int, roundParams responsesRoundParams, roundBody []byte) bool {
+	rec := newResponseRecorder()
+	s.executeSingleResponsesRound(rec, roundParams, roundBody, false)
+	if rec.status >= 400 {
+		if round == 0 {
+			rec.writeTo(st.w)
+			return true
 		}
+		writeResponsesError(st.w, rec.status, extractBufferedError(rec.status, rec.body.Bytes()))
+		return true
+	}
+	respObj, err := decodeObject(rec.body.Bytes())
+	if err != nil {
+		writeResponsesError(st.w, http.StatusBadGateway, "Upstream returned invalid Responses JSON.")
+		return true
+	}
+	if st.finalRespID == "" {
+		st.finalRespID = text(respObj["id"])
+	}
+	st.totals.add(obj(respObj["usage"]))
+	rawOutput := array(respObj["output"])
 
-		calls := make([]searchCallRequest, 0, len(interceptor.searchCalls))
-		for _, item := range interceptor.searchCalls {
-			callID := text(item["call_id"])
-			if callID == "" {
-				callID = "call_" + provider.RequestID()
-			}
-			wsID := "ws_" + callID
-			query := parseWebSearchQuery(text(item["arguments"]))
-			outIdx := len(clientOutput)
-			wsItem := object{
-				"type":   "web_search_call",
-				"id":     wsID,
-				"status": "in_progress",
-				"action": object{"type": "search", "query": query},
-			}
-			clientOutput = append(clientOutput, wsItem)
-			if err := emitter.send("response.output_item.added", object{"output_index": outIdx, "item": wsItem}); err != nil {
-				return
-			}
-			if err := emitter.send("response.web_search_call.in_progress", object{"item_id": wsID, "output_index": outIdx}); err != nil {
-				return
-			}
-			if err := emitter.send("response.web_search_call.searching", object{"item_id": wsID, "output_index": outIdx}); err != nil {
-				return
-			}
-			calls = append(calls, searchCallRequest{
-				callID:      callID,
-				wsID:        wsID,
-				query:       query,
-				outputIndex: outIdx,
+	var searchCalls []searchCallRequest
+	for _, raw := range rawOutput {
+		item := obj(raw)
+		if classifyItem(item, st.prep.syntheticName) == kindSearchCall {
+			callID := ensureCallID(item)
+			searchCalls = append(searchCalls, searchCallRequest{
+				callID: callID,
+				wsID:   "ws_" + callID,
+				query:  parseWebSearchQuery(text(item["arguments"])),
 			})
 		}
+	}
 
-		outcomes := executeWebSearches(params.ctx, searcher, calls)
-		outcomeByCallID := make(map[string]searchCallOutcome, len(outcomes))
-		for _, out := range outcomes {
-			outcomeByCallID[out.req.callID] = out
+	if len(searchCalls) == 0 {
+		st.clientOutput = append(st.clientOutput, rawOutput...)
+		if st.finalRespID != "" {
+			respObj["id"] = st.finalRespID
+		}
+		respObj["output"] = st.clientOutput
+		respObj["usage"] = st.totals.toObject()
+		writeJSON(st.w, respObj)
+		return true
+	}
+	if round == maxWebSearchRounds {
+		return false
+	}
+
+	outcomes := executeWebSearches(st.params.ctx, st.searcher, searchCalls)
+	outcomeByCallID := make(map[string]searchCallOutcome, len(outcomes))
+	for _, out := range outcomes {
+		outcomeByCallID[out.req.callID] = out
+	}
+
+	for _, raw := range rawOutput {
+		item := obj(raw)
+		switch classifyItem(item, st.prep.syntheticName) {
+		case kindSearchCall:
+			out := outcomeByCallID[text(item["call_id"])]
 			status := "completed"
 			if out.err != nil {
 				status = "failed"
 			}
-			doneItem := object{
+			st.clientOutput = append(st.clientOutput, object{
 				"type":   "web_search_call",
 				"id":     out.req.wsID,
 				"status": status,
 				"action": object{"type": "search", "query": out.req.query},
-			}
-			clientOutput[out.req.outputIndex] = doneItem
-			if err := emitter.send("response.web_search_call.completed", object{"item_id": out.req.wsID, "output_index": out.req.outputIndex}); err != nil {
-				return
-			}
-			if err := emitter.send("response.output_item.done", object{"output_index": out.req.outputIndex, "item": doneItem}); err != nil {
-				return
-			}
-		}
-
-		appendContinuationInput(src, interceptor.rawOutput, prep.syntheticName, outcomeByCallID)
-		if prep.forcedSearch {
-			resetForcedWebSearchToolChoice(src, prep.syntheticName)
+			})
+		case kindPassthrough:
+			st.clientOutput = append(st.clientOutput, item)
 		}
 	}
+
+	appendContinuationInput(st.prep.src, rawOutput, st.prep.syntheticName, outcomeByCallID)
+	if st.prep.forcedSearch {
+		resetForcedWebSearchToolChoice(st.prep.src, st.prep.syntheticName)
+	}
+	return false
+}
+
+func (s *Server) runStreamingSearchRound(st *webSearchFallbackState, round int, roundParams responsesRoundParams, roundBody []byte) bool {
+	interceptor := newSSERoundInterceptor(st.emitter, &st.clientOutput, &st.finalRespID, st.prep.syntheticName, round == 0)
+	s.executeSingleResponsesRound(interceptor, roundParams, roundBody, true)
+	interceptor.flushPending()
+
+	if interceptor.status >= 400 {
+		if round == 0 && !st.emitter.started {
+			interceptor.writeErrorTo(st.w)
+			return true
+		}
+		failResponsesFallback(st.w, st.emitter, interceptor.status, extractBufferedError(interceptor.status, interceptor.errBody.Bytes()))
+		return true
+	}
+	if interceptor.roundErr != nil {
+		failResponsesFallback(st.w, st.emitter, http.StatusBadGateway, interceptor.roundErr.Error())
+		return true
+	}
+	if !interceptor.completed {
+		failResponsesFallback(st.w, st.emitter, http.StatusBadGateway, "Upstream stream ended before response.completed")
+		return true
+	}
+	st.totals.add(interceptor.usage)
+
+	if len(interceptor.searchCalls) == 0 {
+		if err := st.emitter.ensureStarted(st.finalRespID); err != nil {
+			return true
+		}
+		for _, item := range interceptor.deferredItems {
+			outIdx := len(st.clientOutput)
+			st.clientOutput = append(st.clientOutput, item)
+			if err := st.emitter.emitOutputItem(outIdx, item); err != nil {
+				return true
+			}
+		}
+		for _, item := range interceptor.anthropicReplays {
+			outIdx := len(st.clientOutput)
+			st.clientOutput = append(st.clientOutput, item)
+			if err := st.emitter.emitOutputItem(outIdx, item); err != nil {
+				return true
+			}
+		}
+		status := interceptor.respStatus
+		if status == "" {
+			status = "completed"
+		}
+		eventType := "response.completed"
+		if status == "incomplete" {
+			eventType = "response.incomplete"
+		}
+		finalResp := object{
+			"id":                 st.emitter.id,
+			"object":             "response",
+			"created_at":         0,
+			"model":              st.params.envelopeModel,
+			"status":             status,
+			"output":             st.clientOutput,
+			"error":              nil,
+			"incomplete_details": interceptor.incomplete,
+			"usage":              st.totals.toObject(),
+		}
+		_ = st.emitter.send(eventType, object{"response": finalResp})
+		return true
+	}
+	if round == maxWebSearchRounds {
+		return false
+	}
+
+	if err := st.emitter.ensureStarted(st.finalRespID); err != nil {
+		return true
+	}
+	// Emit any non-tool passthrough items buffered after a parallel client tool call.
+	for _, item := range interceptor.deferredItems {
+		if classifyItem(item, st.prep.syntheticName) == kindPassthrough {
+			outIdx := len(st.clientOutput)
+			st.clientOutput = append(st.clientOutput, item)
+			if err := st.emitter.emitOutputItem(outIdx, item); err != nil {
+				return true
+			}
+		}
+	}
+
+	calls := make([]searchCallRequest, 0, len(interceptor.searchCalls))
+	for _, item := range interceptor.searchCalls {
+		callID := ensureCallID(item)
+		wsID := "ws_" + callID
+		query := parseWebSearchQuery(text(item["arguments"]))
+		outIdx := len(st.clientOutput)
+		wsItem := object{
+			"type":   "web_search_call",
+			"id":     wsID,
+			"status": "in_progress",
+			"action": object{"type": "search", "query": query},
+		}
+		st.clientOutput = append(st.clientOutput, wsItem)
+		if err := st.emitter.send("response.output_item.added", object{"output_index": outIdx, "item": wsItem}); err != nil {
+			return true
+		}
+		if err := st.emitter.send("response.web_search_call.in_progress", object{"item_id": wsID, "output_index": outIdx}); err != nil {
+			return true
+		}
+		if err := st.emitter.send("response.web_search_call.searching", object{"item_id": wsID, "output_index": outIdx}); err != nil {
+			return true
+		}
+		calls = append(calls, searchCallRequest{
+			callID:      callID,
+			wsID:        wsID,
+			query:       query,
+			outputIndex: outIdx,
+		})
+	}
+
+	outcomes := executeWebSearches(st.params.ctx, st.searcher, calls)
+	outcomeByCallID := make(map[string]searchCallOutcome, len(outcomes))
+	for _, out := range outcomes {
+		outcomeByCallID[out.req.callID] = out
+		status := "completed"
+		if out.err != nil {
+			status = "failed"
+		}
+		doneItem := object{
+			"type":   "web_search_call",
+			"id":     out.req.wsID,
+			"status": status,
+			"action": object{"type": "search", "query": out.req.query},
+		}
+		st.clientOutput[out.req.outputIndex] = doneItem
+		if err := st.emitter.send("response.web_search_call.completed", object{"item_id": out.req.wsID, "output_index": out.req.outputIndex}); err != nil {
+			return true
+		}
+		if err := st.emitter.send("response.output_item.done", object{"output_index": out.req.outputIndex, "item": doneItem}); err != nil {
+			return true
+		}
+	}
+
+	appendContinuationInput(st.prep.src, interceptor.rawOutput, st.prep.syntheticName, outcomeByCallID)
+	if st.prep.forcedSearch {
+		resetForcedWebSearchToolChoice(st.prep.src, st.prep.syntheticName)
+	}
+	return false
 }
 
 func appendContinuationInput(src object, rawOutput []any, syntheticName string, outcomeByCallID map[string]searchCallOutcome) {
@@ -666,8 +706,8 @@ func appendContinuationInput(src object, rawOutput []any, syntheticName string, 
 	input = append(input, rawOutput...)
 	for _, raw := range rawOutput {
 		item := obj(raw)
-		switch {
-		case isSyntheticSearchItem(item, syntheticName):
+		switch classifyItem(item, syntheticName) {
+		case kindSearchCall:
 			callID := text(item["call_id"])
 			out := outcomeByCallID[callID]
 			input = append(input, object{
@@ -675,20 +715,33 @@ func appendContinuationInput(src object, rawOutput []any, syntheticName string, 
 				"call_id": callID,
 				"output":  formatWebSearchToolOutput(out.req.query, out.items, out.err),
 			})
-		case isClientToolItem(item, syntheticName):
+		case kindClientTool:
 			callID := text(item["call_id"])
 			if callID == "" {
 				continue
 			}
-			outType := "function_call_output"
-			if text(item["type"]) == "custom_tool_call" {
-				outType = "custom_tool_call_output"
+			switch text(item["type"]) {
+			case "tool_search_call":
+				input = append(input, object{
+					"type":      "tool_search_output",
+					"call_id":   callID,
+					"execution": "client",
+					"status":    "completed",
+					"tools":     []any{},
+				})
+			case "custom_tool_call":
+				input = append(input, object{
+					"type":    "custom_tool_call_output",
+					"call_id": callID,
+					"output":  `{"error":"Tool execution was deferred while web_search completed. Please call this tool again if still needed."}`,
+				})
+			default:
+				input = append(input, object{
+					"type":    "function_call_output",
+					"call_id": callID,
+					"output":  `{"error":"Tool execution was deferred while web_search completed. Please call this tool again if still needed."}`,
+				})
 			}
-			input = append(input, object{
-				"type":    outType,
-				"call_id": callID,
-				"output":  `{"error":"Tool execution was deferred while web_search completed. Please call this tool again if still needed."}`,
-			})
 		}
 	}
 	src["input"] = input
@@ -700,6 +753,18 @@ func failResponsesFallback(w http.ResponseWriter, emitter *responsesEmitter, sta
 		return
 	}
 	writeResponsesError(w, status, message)
+}
+
+func extractBufferedError(status int, body []byte) string {
+	if parsed, err := decodeObject(body); err == nil {
+		if msg := text(obj(parsed["error"])["message"]); msg != "" {
+			return msg
+		}
+	}
+	if s := strings.TrimSpace(string(body)); s != "" {
+		return s
+	}
+	return fmt.Sprintf("Upstream request failed (%d)", status)
 }
 
 type responseRecorder struct {
@@ -725,30 +790,7 @@ func (r *responseRecorder) writeTo(w http.ResponseWriter) {
 	_, _ = w.Write(r.body.Bytes())
 }
 
-func extractRecorderError(r *responseRecorder) string {
-	parsed, err := decodeObject(r.body.Bytes())
-	if err == nil {
-		if msg := text(obj(parsed["error"])["message"]); msg != "" {
-			return msg
-		}
-	}
-	if s := strings.TrimSpace(r.body.String()); s != "" {
-		return s
-	}
-	return fmt.Sprintf("Upstream request failed (%d)", r.status)
-}
-
-type interceptedItemKind int
-
-const (
-	kindPassthrough interceptedItemKind = iota
-	kindSearchCall
-	kindClientTool
-	kindAnthropicReplay
-)
-
 type sseRoundInterceptor struct {
-	realW         http.ResponseWriter
 	emitter       *responsesEmitter
 	clientOutput  *[]any
 	finalRespID   *string
@@ -760,14 +802,15 @@ type sseRoundInterceptor struct {
 	wroteHeader bool
 	isSSE       bool
 
-	buf       bytes.Buffer
-	errBody   bytes.Buffer
-	itemKinds map[int]interceptedItemKind
-	indexMap  map[int]int
+	buf          bytes.Buffer
+	errBody      bytes.Buffer
+	itemKinds    map[int]interceptedItemKind
+	indexMap     map[int]int
+	deferOrdered bool
 
 	rawOutput        []any
 	searchCalls      []object
-	clientTools      []object
+	deferredItems    []object
 	anthropicReplays []object
 
 	completed  bool
@@ -777,9 +820,8 @@ type sseRoundInterceptor struct {
 	roundErr   error
 }
 
-func newSSERoundInterceptor(realW http.ResponseWriter, emitter *responsesEmitter, clientOutput *[]any, finalRespID *string, syntheticName string, firstRound bool) *sseRoundInterceptor {
+func newSSERoundInterceptor(emitter *responsesEmitter, clientOutput *[]any, finalRespID *string, syntheticName string, firstRound bool) *sseRoundInterceptor {
 	return &sseRoundInterceptor{
-		realW:         realW,
 		emitter:       emitter,
 		clientOutput:  clientOutput,
 		finalRespID:   finalRespID,
@@ -819,7 +861,6 @@ func (s *sseRoundInterceptor) Write(p []byte) (int, error) {
 
 func (s *sseRoundInterceptor) flushPending() {
 	if s.status < 400 && !s.isSSE && s.errBody.Len() > 0 {
-		// Upstream returned a non-SSE JSON response even though stream was requested.
 		respObj, err := decodeObject(s.errBody.Bytes())
 		if err != nil {
 			s.roundErr = errors.New("Upstream returned invalid Responses JSON")
@@ -834,25 +875,24 @@ func (s *sseRoundInterceptor) flushPending() {
 		for _, raw := range array(respObj["output"]) {
 			item := obj(raw)
 			s.rawOutput = append(s.rawOutput, item)
-			switch {
-			case isSyntheticSearchItem(item, s.syntheticName):
+			switch classifyItem(item, s.syntheticName) {
+			case kindSearchCall:
 				s.searchCalls = append(s.searchCalls, item)
-			case isClientToolItem(item, s.syntheticName):
-				s.clientTools = append(s.clientTools, item)
-			case isAnthropicReplayItem(item):
+			case kindClientTool:
+				s.deferOrdered = true
+				s.deferredItems = append(s.deferredItems, item)
+			case kindAnthropicReplay:
 				s.anthropicReplays = append(s.anthropicReplays, item)
 			default:
-				if !s.emitter.started {
-					if *s.finalRespID == "" {
-						*s.finalRespID = "resp_" + provider.RequestID()
-					}
-					s.emitter.id = *s.finalRespID
-					s.emitter.started = true
-					if err := s.emitter.emitStart(); err != nil {
-						s.roundErr = err
-						return
-					}
+				if s.deferOrdered {
+					s.deferredItems = append(s.deferredItems, item)
+					continue
 				}
+				if err := s.emitter.ensureStarted(*s.finalRespID); err != nil {
+					s.roundErr = err
+					return
+				}
+				*s.finalRespID = s.emitter.id
 				outIdx := len(*s.clientOutput)
 				*s.clientOutput = append(*s.clientOutput, item)
 				if err := s.emitter.emitOutputItem(outIdx, item); err != nil {
@@ -876,19 +916,6 @@ func (s *sseRoundInterceptor) writeErrorTo(w http.ResponseWriter) {
 	}
 	w.WriteHeader(s.status)
 	_, _ = w.Write(s.errBody.Bytes())
-}
-
-func (s *sseRoundInterceptor) errorMessage() string {
-	parsed, err := decodeObject(s.errBody.Bytes())
-	if err == nil {
-		if msg := text(obj(parsed["error"])["message"]); msg != "" {
-			return msg
-		}
-	}
-	if msg := strings.TrimSpace(s.errBody.String()); msg != "" {
-		return msg
-	}
-	return fmt.Sprintf("Upstream request failed (%d)", s.status)
 }
 
 func (s *sseRoundInterceptor) drainFrames() {
@@ -948,22 +975,6 @@ func (s *sseRoundInterceptor) processFrame(frame []byte) {
 	s.handleEvent(ev)
 }
 
-func (s *sseRoundInterceptor) ensureEmitterStarted(id string) error {
-	if s.emitter.started {
-		return nil
-	}
-	if id == "" {
-		id = *s.finalRespID
-	}
-	if id == "" {
-		id = "resp_" + provider.RequestID()
-	}
-	*s.finalRespID = id
-	s.emitter.id = id
-	s.emitter.started = true
-	return s.emitter.emitStart()
-}
-
 func (s *sseRoundInterceptor) handleEvent(ev object) {
 	kind := text(ev["type"])
 	switch kind {
@@ -974,36 +985,41 @@ func (s *sseRoundInterceptor) handleEvent(ev object) {
 			}
 		}
 		if s.firstRound {
-			if err := s.ensureEmitterStarted(*s.finalRespID); err != nil {
-				s.roundErr = err
-			}
-		}
-	case "response.in_progress":
-		// Emitted once alongside response.created.
-	case "response.output_item.added":
-		localIdx := number(ev["output_index"])
-		item := obj(ev["item"])
-		switch {
-		case isSyntheticSearchItem(item, s.syntheticName):
-			s.itemKinds[localIdx] = kindSearchCall
-		case isClientToolItem(item, s.syntheticName):
-			s.itemKinds[localIdx] = kindClientTool
-		case isAnthropicReplayItem(item):
-			s.itemKinds[localIdx] = kindAnthropicReplay
-		default:
-			s.itemKinds[localIdx] = kindPassthrough
-			if err := s.ensureEmitterStarted(*s.finalRespID); err != nil {
+			if err := s.emitter.ensureStarted(*s.finalRespID); err != nil {
 				s.roundErr = err
 				return
 			}
-			globalIdx := len(*s.clientOutput)
-			*s.clientOutput = append(*s.clientOutput, item)
-			s.indexMap[localIdx] = globalIdx
-			ev["output_index"] = globalIdx
-			delete(ev, "sequence_number")
-			if err := s.emitter.send(kind, ev); err != nil {
-				s.roundErr = err
-			}
+			*s.finalRespID = s.emitter.id
+		}
+	case "response.in_progress":
+	case "response.output_item.added":
+		localIdx := number(ev["output_index"])
+		item := obj(ev["item"])
+		itemKind := classifyItem(item, s.syntheticName)
+		if itemKind == kindClientTool {
+			s.deferOrdered = true
+		}
+		if itemKind == kindPassthrough && s.deferOrdered {
+			// Preserve exact item order after a buffered client tool call.
+			s.itemKinds[localIdx] = kindClientTool
+			return
+		}
+		s.itemKinds[localIdx] = itemKind
+		if itemKind != kindPassthrough {
+			return
+		}
+		if err := s.emitter.ensureStarted(*s.finalRespID); err != nil {
+			s.roundErr = err
+			return
+		}
+		*s.finalRespID = s.emitter.id
+		globalIdx := len(*s.clientOutput)
+		*s.clientOutput = append(*s.clientOutput, item)
+		s.indexMap[localIdx] = globalIdx
+		ev["output_index"] = globalIdx
+		delete(ev, "sequence_number")
+		if err := s.emitter.send(kind, ev); err != nil {
+			s.roundErr = err
 		}
 	case "response.output_item.done":
 		localIdx := number(ev["output_index"])
@@ -1013,15 +1029,11 @@ func (s *sseRoundInterceptor) handleEvent(ev object) {
 		}
 		itemKind, known := s.itemKinds[localIdx]
 		if !known && item != nil {
-			switch {
-			case isSyntheticSearchItem(item, s.syntheticName):
-				itemKind = kindSearchCall
-			case isClientToolItem(item, s.syntheticName):
+			itemKind = classifyItem(item, s.syntheticName)
+			if itemKind == kindClientTool {
+				s.deferOrdered = true
+			} else if itemKind == kindPassthrough && s.deferOrdered {
 				itemKind = kindClientTool
-			case isAnthropicReplayItem(item):
-				itemKind = kindAnthropicReplay
-			default:
-				itemKind = kindPassthrough
 			}
 		}
 		switch itemKind {
@@ -1031,7 +1043,7 @@ func (s *sseRoundInterceptor) handleEvent(ev object) {
 			}
 		case kindClientTool:
 			if item != nil {
-				s.clientTools = append(s.clientTools, item)
+				s.deferredItems = append(s.deferredItems, item)
 			}
 		case kindAnthropicReplay:
 			if item != nil {
@@ -1040,10 +1052,11 @@ func (s *sseRoundInterceptor) handleEvent(ev object) {
 		case kindPassthrough:
 			globalIdx, ok := s.indexMap[localIdx]
 			if !ok {
-				if err := s.ensureEmitterStarted(*s.finalRespID); err != nil {
+				if err := s.emitter.ensureStarted(*s.finalRespID); err != nil {
 					s.roundErr = err
 					return
 				}
+				*s.finalRespID = s.emitter.id
 				globalIdx = len(*s.clientOutput)
 				*s.clientOutput = append(*s.clientOutput, item)
 				s.indexMap[localIdx] = globalIdx
@@ -1057,8 +1070,7 @@ func (s *sseRoundInterceptor) handleEvent(ev object) {
 			}
 		}
 	case "response.completed", "response.incomplete":
-		resp := obj(ev["response"])
-		if resp != nil {
+		if resp := obj(ev["response"]); resp != nil {
 			if id := text(resp["id"]); id != "" && *s.finalRespID == "" {
 				*s.finalRespID = id
 			}
@@ -1153,7 +1165,7 @@ func (s *Server) executeSingleResponsesRound(w http.ResponseWriter, params respo
 		header.Del("OpenAI-Beta")
 	}
 
-	response, err := params.target.Client.Forward(params.ctx, provider.RawRequest{
+	response := forwardUpstream(params.ctx, w, params.target, params.model.ProviderID, provider.RawRequest{
 		Endpoint:       endpoint,
 		RawQuery:       params.rawQuery,
 		Body:           body,
@@ -1162,33 +1174,12 @@ func (s *Server) executeSingleResponsesRound(w http.ResponseWriter, params respo
 		AgentInitiated: params.agent,
 		Vision:         params.vision,
 		Stream:         stream,
-	})
-	if err != nil {
-		status, kind := http.StatusBadGateway, "transport"
-		message := "Upstream request failed. Check the selected provider's sign-in and connection in Copilot Chat."
-		switch {
-		case errors.Is(err, context.Canceled):
-			kind, message = "canceled", "The upstream request was canceled."
-		case errors.Is(err, context.DeadlineExceeded):
-			status, kind = http.StatusGatewayTimeout, "timeout"
-			message = "The upstream request timed out. Retry the request."
-		}
-		logUpstreamFailure(params.ctx, params.model.ProviderID, endpoint, kind, err)
-		writeResponsesError(w, status, message)
+	}, writeResponsesError)
+	if response == nil {
 		return
 	}
 	defer response.Body.Close()
 
-	if response.StatusCode >= 300 && response.StatusCode < 400 {
-		writeResponsesError(w, 502, "The provider returned an unsupported redirect.")
-		return
-	}
-	for key, values := range response.Header {
-		lower := strings.ToLower(key)
-		if lower == "content-type" || lower == "retry-after" || lower == "request-id" || lower == "x-request-id" || strings.HasPrefix(lower, "anthropic-ratelimit-") || strings.HasPrefix(lower, "x-ratelimit-") {
-			w.Header()[key] = slices.Clone(values)
-		}
-	}
 	if reverse {
 		if reverseToInteractions {
 			writeInteractionsResponsesResponse(w, response, params.envelopeModel, params.model.Model.ID, stream, bridge)

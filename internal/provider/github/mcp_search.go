@@ -85,7 +85,14 @@ func (c *Client) WebSearch(ctx context.Context, query string) ([]provider.WebSea
 	if strings.Contains(contentType, "text/event-stream") {
 		err := sse.Read(resp.Body, mcpWebSearchMaxBytes, func(_, data string) error {
 			trimmed := strings.TrimSpace(data)
-			if trimmed != "" && len(rawRPC) == 0 {
+			if trimmed == "" {
+				return nil
+			}
+			var probe struct {
+				Result json.RawMessage `json:"result"`
+				Error  json.RawMessage `json:"error"`
+			}
+			if json.Unmarshal([]byte(trimmed), &probe) == nil && (len(probe.Result) > 0 || len(probe.Error) > 0) {
 				rawRPC = []byte(trimmed)
 			}
 			return nil
@@ -94,7 +101,7 @@ func (c *Client) WebSearch(ctx context.Context, query string) ([]provider.WebSea
 			return nil, fmt.Errorf("read GitHub MCP web_search stream: %w", err)
 		}
 		if len(rawRPC) == 0 {
-			return nil, errors.New("GitHub MCP web_search returned an empty stream")
+			return nil, errors.New("GitHub MCP web_search returned no JSON-RPC result")
 		}
 	} else {
 		rawRPC, err = io.ReadAll(io.LimitReader(resp.Body, mcpWebSearchMaxBytes+1))
@@ -152,12 +159,7 @@ func parseMCPWebSearchRPC(raw []byte) ([]provider.WebSearchItem, error) {
 
 	var parsed struct {
 		SearchResultGroups []struct {
-			Items []struct {
-				Title           string   `json:"title"`
-				URL             string   `json:"url"`
-				Snippets        []string `json:"snippets"`
-				LastUpdatedDate string   `json:"last_updated_date"`
-			} `json:"items"`
+			Items []provider.WebSearchItem `json:"items"`
 		} `json:"search_result_groups"`
 		ErrorMessage string `json:"error_message"`
 	}
@@ -170,14 +172,7 @@ func parseMCPWebSearchRPC(raw []byte) ([]provider.WebSearchItem, error) {
 	}
 	items := []provider.WebSearchItem{}
 	for _, group := range parsed.SearchResultGroups {
-		for _, item := range group.Items {
-			items = append(items, provider.WebSearchItem{
-				Title:           item.Title,
-				URL:             item.URL,
-				Snippets:        item.Snippets,
-				LastUpdatedDate: item.LastUpdatedDate,
-			})
-		}
+		items = append(items, group.Items...)
 	}
 	return items, nil
 }
