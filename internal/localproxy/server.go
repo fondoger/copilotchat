@@ -505,6 +505,22 @@ func stripBridgeHeaders(src http.Header, stripOpenAI bool) http.Header {
 }
 
 func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, call apiCall) {
+	var fallbackSearcher provider.WebSearcher
+	var fallbackPrep messagesWebSearchPrep
+	if call.model.Model.Tools && !provider.SupportsNativeSearch(call.model.Model) {
+		if searcher, ok := call.target.Client.(provider.WebSearcher); ok {
+			var err error
+			fallbackPrep, err = prepareMessagesWebSearchFallback(call.body)
+			if err != nil {
+				apiError(w, 400, err.Error())
+				return
+			}
+			call.body = fallbackPrep.body
+			if fallbackPrep.active {
+				fallbackSearcher = searcher
+			}
+		}
+	}
 	if call.endpoint == "/v1/messages/count_tokens" {
 		call.target.writeCountTokens(w, r, call.ctx, call.model.Model, provider.RawRequest{
 			Body:           call.body,
@@ -515,19 +531,9 @@ func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, call apiC
 		})
 		return
 	}
-	if !provider.SupportsNativeSearch(call.model.Model) {
-		if searcher, ok := call.target.Client.(provider.WebSearcher); ok {
-			prep, err := prepareMessagesWebSearchFallback(call.body)
-			if err != nil {
-				apiError(w, 400, err.Error())
-				return
-			}
-			call.body = prep.body
-			if prep.active {
-				s.serveMessagesWebSearchFallback(w, call, prep, searcher)
-				return
-			}
-		}
+	if fallbackPrep.active {
+		s.serveMessagesWebSearchFallback(w, call, fallbackPrep, fallbackSearcher)
+		return
 	}
 	s.executeSingleMessagesRound(w, call, call.body, call.stream)
 }

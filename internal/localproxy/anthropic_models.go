@@ -122,7 +122,7 @@ func anthropicCapabilities(model Model, fallbackWebSearch bool) object {
 			result[key] = defaults[key]
 		}
 	}
-	if fallbackWebSearch {
+	if fallbackWebSearch && m.Tools {
 		serverTools := obj(result["server_tools"])
 		if serverTools == nil {
 			serverTools = object{"supported": true, "code_execution": capability(false), "web_search": capability(true)}

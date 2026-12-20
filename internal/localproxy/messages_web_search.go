@@ -87,8 +87,12 @@ func prepareMessagesWebSearchFallback(body []byte) (messagesWebSearchPrep, error
 	rewrittenTools := make([]any, 0, len(tools))
 	injected := false
 	for _, raw := range tools {
-		if strings.HasPrefix(text(obj(raw)["type"]), "web_search_") {
+		tool := obj(raw)
+		if strings.HasPrefix(text(tool["type"]), "web_search_") {
 			if !injected {
+				if cc, ok := tool["cache_control"]; ok && cc != nil {
+					syntheticTool["cache_control"] = cc
+				}
 				rewrittenTools = append(rewrittenTools, syntheticTool)
 				injected = true
 			}
@@ -138,8 +142,9 @@ func stripFallbackMessagesWebSearchHistory(src object) bool {
 		filtered := make([]any, 0, len(blocks))
 		msgChanged := false
 		for _, rawBlock := range blocks {
-			kind := text(obj(rawBlock)["type"])
-			if kind == "server_tool_use" || kind == "web_search_tool_result" {
+			block := obj(rawBlock)
+			kind := text(block["type"])
+			if (kind == "server_tool_use" && text(block["name"]) == "web_search") || kind == "web_search_tool_result" {
 				msgChanged = true
 				changed = true
 				continue
@@ -187,8 +192,8 @@ func removeMessagesSyntheticTool(src object, syntheticName string) {
 		filtered = append(filtered, raw)
 	}
 	if len(filtered) == 0 {
-		delete(src, "tools")
-		delete(src, "tool_choice")
+		// Keep src["tools"] intact so native /v1/messages accepts prior tool_use/tool_result history.
+		src["tool_choice"] = object{"type": "none"}
 		return
 	}
 	src["tools"] = filtered
