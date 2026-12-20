@@ -20,7 +20,7 @@ func TestAnthropicModelsMetadata(t *testing.T) {
 		Lifecycle: "deprecated", DeprecatedAt: "2026-10-20T00:00:00Z", RetiresAt: "2027-01-01T00:00:00Z", Line: "sonnet",
 		Capabilities: json.RawMessage(`{"batch":{"supported":true},"image_input":{"supported":true},"effort":{"supported":true,"xhigh":null},"thinking":{"supported":true,"types":{"adaptive":{"supported":true}}},"server_tools":{"supported":true,"web_search":{"supported":true}}}`),
 	}}
-	row := anthropicModel(m)
+	row := anthropicModel(m, false)
 	if row["id"] != m.ID || row["type"] != "model" || row["display_name"] != "Claude Fixture (Work)" || row["created_at"] != "2026-10-01T00:00:00Z" || row["max_input_tokens"] != 1000000 || row["max_tokens"] != 64000 || row["line"] != "sonnet" || row["lifecycle"] != "deprecated" || row["deprecated_at"] != m.Model.DeprecatedAt || row["retires_at"] != m.Model.RetiresAt {
 		t.Fatal("native metadata changed", row)
 	}
@@ -31,7 +31,7 @@ func TestAnthropicModelsMetadata(t *testing.T) {
 	if _, ok := row["object"]; ok {
 		t.Fatal("OpenAI fields leaked into Anthropic model", row)
 	}
-	unknown := anthropicModel(Model{ID: "github-copilot/unknown", Model: provider.Model{ID: "unknown"}})
+	unknown := anthropicModel(Model{ID: "github-copilot/unknown", Model: provider.Model{ID: "unknown"}}, false)
 	for _, field := range []string{"max_input_tokens", "max_tokens", "line", "deprecated_at", "retires_at"} {
 		if value, present := unknown[field]; !present || value != nil {
 			t.Fatal("unknown metadata must be explicitly null", field, value)
@@ -44,7 +44,7 @@ func TestAnthropicModelsMetadata(t *testing.T) {
 	m.Model.Endpoint = "/responses"
 	m.Model.Vision, m.Model.PDF, m.Model.StructuredOutputs, m.Model.Reasoning = true, true, true, true
 	m.Model.ThinkingEfforts = []string{"low", "high"}
-	caps = anthropicCapabilities(m)
+	caps = anthropicCapabilities(m, false)
 	for _, key := range []string{"batch", "citations", "code_execution", "context_management", "server_tools"} {
 		if obj(caps[key])["supported"] != false {
 			t.Fatal("unimplemented API advertised", key, caps[key])
@@ -62,7 +62,7 @@ func TestAnthropicModelLine(t *testing.T) {
 		"claude-sonnet": nil, "claude-sonnetish-5": nil,
 	} {
 		model := Model{ID: "github-copilot/" + id, Model: provider.Model{ID: id, Line: "upstream-other-line"}}
-		if got := anthropicModel(model)["line"]; got != want {
+		if got := anthropicModel(model, false)["line"]; got != want {
 			t.Errorf("%s: line = %v, want %v", id, got, want)
 		}
 	}
@@ -97,7 +97,7 @@ func TestAnthropicModelsPagination(t *testing.T) {
 	} {
 		t.Run(test.query, func(t *testing.T) {
 			w := httptest.NewRecorder()
-			writeAnthropicModels(w, httptest.NewRequest("GET", "/v1/models"+test.query, nil), models, false)
+			writeAnthropicModels(w, httptest.NewRequest("GET", "/v1/models"+test.query, nil), models, false, nil)
 			var page struct {
 				Data    []struct{ ID string } `json:"data"`
 				HasMore bool                  `json:"has_more"`
@@ -125,7 +125,7 @@ func TestAnthropicModelsPagination(t *testing.T) {
 	}
 	for _, query := range []string{"?limit=0", "?limit=1001", "?limit=no", "?limit=1&limit=2", "?after_id=new&before_id=old", "?after_id=missing", "?lifecycle=invalid", "?lifecycle=active&lifecycle=active&lifecycle=active&lifecycle=active"} {
 		w := httptest.NewRecorder()
-		writeAnthropicModels(w, httptest.NewRequest("GET", "/v1/models"+query, nil), models, false)
+		writeAnthropicModels(w, httptest.NewRequest("GET", "/v1/models"+query, nil), models, false, nil)
 		if w.Code != 400 {
 			t.Fatal(query, w.Code, w.Body.String())
 		}
@@ -135,7 +135,7 @@ func TestAnthropicModelsPagination(t *testing.T) {
 		t.Fatal("catalog mutated routing order")
 	}
 	w := httptest.NewRecorder()
-	writeAnthropicModels(w, httptest.NewRequest("GET", "/v1/models", nil), nil, false)
+	writeAnthropicModels(w, httptest.NewRequest("GET", "/v1/models", nil), nil, false, nil)
 	var empty struct {
 		Data    []object `json:"data"`
 		FirstID any      `json:"first_id"`

@@ -78,7 +78,7 @@ func claudeModelLine(id string) string {
 
 // Fill missing native fields from facts already loaded from the Copilot catalog.
 // A model must not advertise APIs that the gateway cannot forward or translate.
-func anthropicCapabilities(model Model) object {
+func anthropicCapabilities(model Model, fallbackWebSearch bool) object {
 	m := model.Model
 	native := supports(m, "/v1/messages")
 	effort := capability(false)
@@ -122,10 +122,20 @@ func anthropicCapabilities(model Model) object {
 			result[key] = defaults[key]
 		}
 	}
+	if fallbackWebSearch {
+		serverTools := obj(result["server_tools"])
+		if serverTools == nil {
+			serverTools = object{"supported": true, "code_execution": capability(false), "web_search": capability(true)}
+			result["server_tools"] = serverTools
+		} else {
+			serverTools["supported"] = true
+			serverTools["web_search"] = capability(true)
+		}
+	}
 	return result
 }
 
-func anthropicModel(model Model) object {
+func anthropicModel(model Model, fallbackWebSearch bool) object {
 	m := model.Model
 	label := m.Name
 	if label == "" {
@@ -146,13 +156,13 @@ func anthropicModel(model Model) object {
 	return object{
 		"type": "model", "id": model.ID, "display_name": label,
 		"created_at":       modelReleaseDate(m.CreatedAt).Format(time.RFC3339Nano),
-		"capabilities":     anthropicCapabilities(model),
+		"capabilities":     anthropicCapabilities(model, fallbackWebSearch),
 		"max_input_tokens": positiveLimit(m.ContextWindow), "max_tokens": positiveLimit(m.MaxOutputTokens),
 		"lifecycle": lifecycle, "deprecated_at": deprecated, "retires_at": retires, "line": line,
 	}
 }
 
-func writeAnthropicModels(w http.ResponseWriter, r *http.Request, models []Model, desktop bool) {
+func writeAnthropicModels(w http.ResponseWriter, r *http.Request, models []Model, desktop bool, webSearchProviders map[string]bool) {
 	q := r.URL.Query()
 	limit := 20
 	if values, ok := q["limit"]; ok {
@@ -220,7 +230,7 @@ func writeAnthropicModels(w http.ResponseWriter, r *http.Request, models []Model
 	data := []object{}
 	var firstID, lastID any
 	for _, model := range filtered[start:end] {
-		row := anthropicModel(model)
+		row := anthropicModel(model, webSearchProviders[model.ProviderID])
 		if desktop {
 			row["line"] = claudeDesktopModelLine(model.Model)
 			if strings.HasPrefix(model.ID, "mythos-") {

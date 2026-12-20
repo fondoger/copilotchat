@@ -285,8 +285,17 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 	var models []Model
 	var profileCtx context.Context
 	var profileID string
+	var webSearchProviders map[string]bool
 	if profile != nil {
 		models, profileCtx, profileID = slices.Clone(profile.Models), profile.ctx, profile.ID
+		if endpoint == "/v1/models" {
+			webSearchProviders = make(map[string]bool, len(s.targets))
+			for id, t := range s.targets {
+				if _, ok := t.Client.(provider.WebSearcher); ok {
+					webSearchProviders[id] = true
+				}
+			}
+		}
 	}
 	s.mu.RUnlock()
 	if profile == nil {
@@ -301,7 +310,7 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 		if endpoint == "/codex/models" {
 			writeCodexModels(w, clientModelIDs(models, desktop))
 		} else if endpoint == "/v1/models" {
-			writeAnthropicModels(w, r, models, desktop)
+			writeAnthropicModels(w, r, models, desktop, webSearchProviders)
 		} else {
 			writeModels(w, clientModelIDs(models, desktop))
 		}
@@ -506,24 +515,41 @@ func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, call apiC
 		})
 		return
 	}
+	if !provider.SupportsNativeSearch(call.model.Model) {
+		if searcher, ok := call.target.Client.(provider.WebSearcher); ok {
+			prep, err := prepareMessagesWebSearchFallback(call.body)
+			if err != nil {
+				apiError(w, 400, err.Error())
+				return
+			}
+			call.body = prep.body
+			if prep.active {
+				s.serveMessagesWebSearchFallback(w, call, prep, searcher)
+				return
+			}
+		}
+	}
+	s.executeSingleMessagesRound(w, call, call.body, call.stream)
+}
+
+func (s *Server) executeSingleMessagesRound(w http.ResponseWriter, call apiCall, body []byte, stream bool) {
 	if supports(call.model.Model, "/v1/messages") {
+		call.body, call.stream = body, stream
 		s.servePassthrough(w, call)
 		return
 	}
 	toInteractions := !supports(call.model.Model, "/responses")
 	var (
-		body       []byte
-		stream     bool
 		trampoline *deferredToolTrampoline
 		search     *messagesSearchContext
 		endpoint   string
 		err        error
 	)
 	if toInteractions {
-		body, stream, trampoline, err = messagesToInteractionsRequest(call.body, call.model.Model)
+		body, stream, trampoline, err = messagesToInteractionsRequest(body, call.model.Model)
 		endpoint = "/interactions"
 	} else {
-		body, stream, search, err = convertMessagesRequest(call.body, call.model.Model, call.classifier)
+		body, stream, search, err = convertMessagesRequest(body, call.model.Model, call.classifier)
 		endpoint = "/responses"
 	}
 	if err != nil {
@@ -533,8 +559,8 @@ func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, call apiC
 	response := forwardUpstream(call.ctx, w, call.target, call.model.ProviderID, provider.RawRequest{
 		Endpoint:       endpoint,
 		Body:           body,
-		Header:         stripBridgeHeaders(r.Header, false),
-		ConversationID: conversationID(call.profileID+":"+call.model.ProviderID, r.Header),
+		Header:         stripBridgeHeaders(call.reqHeader, false),
+		ConversationID: conversationID(call.profileID+":"+call.model.ProviderID, call.reqHeader),
 		AgentInitiated: call.agent,
 		Vision:         call.vision,
 		Stream:         stream,
