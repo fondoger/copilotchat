@@ -391,6 +391,8 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 		ctx:           ctx,
 		profileID:     profileID,
 		endpoint:      endpoint,
+		reqHeader:     r.Header,
+		rawQuery:      betaQueryString(r),
 		envelopeModel: envelope.Model,
 		model:         model,
 		target:        target,
@@ -404,9 +406,9 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 	case "/v1/messages":
 		s.serveMessages(w, r, call)
 	case "/responses":
-		s.serveResponses(w, r, call)
+		s.serveResponses(w, call)
 	default:
-		s.servePassthrough(w, r, call)
+		s.servePassthrough(w, call)
 	}
 }
 
@@ -424,6 +426,8 @@ type apiCall struct {
 	ctx           context.Context
 	profileID     string
 	endpoint      string
+	reqHeader     http.Header
+	rawQuery      string
 	envelopeModel string
 	model         Model
 	target        *entry
@@ -503,7 +507,7 @@ func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, call apiC
 		return
 	}
 	if supports(call.model.Model, "/v1/messages") {
-		s.servePassthrough(w, r, call)
+		s.servePassthrough(w, call)
 		return
 	}
 	toInteractions := !supports(call.model.Model, "/responses")
@@ -546,55 +550,110 @@ func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, call apiC
 	writeMessagesResponse(w, response, call.envelopeModel, stream, search)
 }
 
-func (s *Server) serveResponses(w http.ResponseWriter, r *http.Request, call apiCall) {
-	body := call.body
-	var fallbackSearcher provider.WebSearcher
-	var fallbackPrep responsesWebSearchPrep
+func (s *Server) serveResponses(w http.ResponseWriter, call apiCall) {
 	if call.endpoint == "/responses" && !provider.SupportsNativeSearch(call.model.Model) {
 		if searcher, ok := call.target.Client.(provider.WebSearcher); ok {
-			var err error
-			fallbackPrep, err = prepareResponsesWebSearchFallback(body)
+			prep, err := prepareResponsesWebSearchFallback(call.body)
 			if err != nil {
-				apiError(w, 400, err.Error())
+				writeResponsesError(w, 400, err.Error())
 				return
 			}
-			body = fallbackPrep.body
-			if fallbackPrep.active {
-				fallbackSearcher = searcher
+			call.body = prep.body
+			if prep.active {
+				s.serveResponsesWebSearchFallback(w, call, prep, searcher)
+				return
 			}
 		}
 	}
-	reverse := call.endpoint == "/responses" && !supports(call.model.Model, "/responses")
-	rawQuery := ""
-	if !reverse {
-		rawQuery = betaQueryString(r)
-	}
-	params := responsesRoundParams{
-		ctx:           call.ctx,
-		endpoint:      call.endpoint,
-		reqHeader:     r.Header,
-		rawQuery:      rawQuery,
-		envelopeModel: call.envelopeModel,
-		model:         call.model,
-		target:        call.target,
-		profileID:     call.profileID,
-		vision:        call.vision,
-		agent:         call.agent,
-	}
-	if fallbackPrep.active {
-		s.serveResponsesWebSearchFallback(w, params, fallbackPrep, fallbackSearcher, call.stream)
-		return
-	}
-	s.executeSingleResponsesRound(w, params, body, call.stream, apiError)
+	s.executeSingleResponsesRound(w, call, call.body, call.stream)
 }
 
-func (s *Server) servePassthrough(w http.ResponseWriter, r *http.Request, call apiCall) {
+func (s *Server) executeSingleResponsesRound(w http.ResponseWriter, call apiCall, body []byte, stream bool) {
+	endpoint := call.endpoint
+	if endpoint == "" {
+		endpoint = "/responses"
+	}
+	reverse := endpoint == "/responses" && !supports(call.model.Model, "/responses")
+	reverseToInteractions := reverse && !supports(call.model.Model, "/v1/messages")
+
+	var bridge *responsesBridge
+	var toolSearch *toolSearchContext
+	var err error
+	if reverse {
+		if reverseToInteractions {
+			body, stream, bridge, err = responsesToInteractionsRequest(body, call.model.Model)
+			endpoint = "/interactions"
+		} else {
+			body, stream, bridge, err = responsesToMessages(body, call.model.Model)
+			endpoint = "/v1/messages"
+		}
+		if err != nil {
+			writeResponsesError(w, 400, err.Error())
+			return
+		}
+	} else {
+		fields, decodeErr := decodeObject(body)
+		if decodeErr != nil {
+			writeResponsesError(w, 400, decodeErr.Error())
+			return
+		}
+		toolSearch, err = normalizeResponsesTools(fields, toolSearchOptions{native: usesNativeToolSearch(call.model.Model.ID)})
+		if err != nil {
+			writeResponsesError(w, 400, err.Error())
+			return
+		}
+		if toolSearch != nil {
+			body, err = json.Marshal(fields)
+			if err != nil {
+				writeResponsesError(w, 400, err.Error())
+				return
+			}
+		}
+	}
+
+	header, rawQuery := call.reqHeader, call.rawQuery
+	if reverse {
+		header = stripBridgeHeaders(call.reqHeader, true)
+		rawQuery = ""
+	}
+
+	response := forwardUpstream(call.ctx, w, call.target, call.model.ProviderID, provider.RawRequest{
+		Endpoint:       endpoint,
+		RawQuery:       rawQuery,
+		Body:           body,
+		Header:         header,
+		ConversationID: conversationID(call.profileID+":"+call.model.ProviderID, call.reqHeader),
+		AgentInitiated: call.agent,
+		Vision:         call.vision,
+		Stream:         stream,
+	}, writeResponsesError)
+	if response == nil {
+		return
+	}
+	defer response.Body.Close()
+
+	if reverse {
+		if reverseToInteractions {
+			writeInteractionsResponsesResponse(w, response, call.envelopeModel, call.model.Model.ID, stream, bridge)
+			return
+		}
+		writeResponsesResponse(w, response, call.envelopeModel, stream, bridge)
+		return
+	}
+	if toolSearch != nil {
+		writeToolSearchResponse(w, response, toolSearch)
+		return
+	}
+	copyStreamingResponse(w, response)
+}
+
+func (s *Server) servePassthrough(w http.ResponseWriter, call apiCall) {
 	response := forwardUpstream(call.ctx, w, call.target, call.model.ProviderID, provider.RawRequest{
 		Endpoint:       call.endpoint,
-		RawQuery:       betaQueryString(r),
+		RawQuery:       call.rawQuery,
 		Body:           call.body,
-		Header:         r.Header,
-		ConversationID: conversationID(call.profileID+":"+call.model.ProviderID, r.Header),
+		Header:         call.reqHeader,
+		ConversationID: conversationID(call.profileID+":"+call.model.ProviderID, call.reqHeader),
 		AgentInitiated: call.agent,
 		Vision:         call.vision,
 		Stream:         call.stream,
