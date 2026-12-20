@@ -39,6 +39,7 @@ type CatalogCapabilities struct {
 		MinBudget         *int     `json:"min_thinking_budget"`
 		MaxBudget         *int     `json:"max_thinking_budget"`
 		StructuredOutputs *bool    `json:"structured_outputs"`
+		WebSearch         *bool    `json:"web_search"`
 	} `json:"supports"`
 	Limits struct {
 		MaxOutput     int `json:"max_output_tokens"`
@@ -136,6 +137,9 @@ func (remote CatalogEntry) Model(endpoint string) Model {
 	}
 	if supports.StructuredOutputs != nil {
 		model.StructuredOutputs = *supports.StructuredOutputs
+	}
+	if supports.WebSearch != nil {
+		model.NativeSearch, model.NativeSearchKnown = *supports.WebSearch, true
 	}
 	if supports.Tools != nil {
 		model.Tools, model.ToolsKnown = *supports.Tools, true
