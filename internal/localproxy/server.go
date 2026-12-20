@@ -327,15 +327,7 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 413, "Request body exceeds 32 MiB or could not be read.")
 		return
 	}
-	var envelope struct {
-		Model    string          `json:"model"`
-		Stream   bool            `json:"stream"`
-		Input    json.RawMessage `json:"input"`
-		Messages []struct {
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
-		} `json:"messages"`
-	}
+	var envelope apiEnvelope
 	if json.Unmarshal(body, &envelope) != nil || envelope.Model == "" {
 		apiError(w, 400, "A JSON request with a model ID is required.")
 		return
@@ -382,89 +374,68 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 		fields["model"], _ = json.Marshal(model.Model.ID)
 		body, _ = json.Marshal(fields)
 	}
-	converted := protocol == "/v1/messages" && !supports(model.Model, "/v1/messages")
-	convertedToInteractions := converted && !supports(model.Model, "/responses")
-	reverse := endpoint == "/responses" && !supports(model.Model, "/responses")
-	reverseToInteractions := reverse && !supports(model.Model, "/v1/messages")
-	var bridge *responsesBridge
-	var toolSearch *toolSearchContext
-	var messagesSearch *messagesSearchContext
-	var interactionsTrampoline *deferredToolTrampoline
-	countTokens := endpoint == "/v1/messages/count_tokens"
-	if desktop && !countTokens {
+	if desktop && endpoint != "/v1/messages/count_tokens" {
 		body = normalizeDesktopEffort(body, model.Model)
 	}
-	stream := envelope.Stream
-	var fallbackSearcher provider.WebSearcher
-	var fallbackPrep responsesWebSearchPrep
-	if endpoint == "/responses" && !provider.SupportsNativeSearch(model.Model) {
-		if searcher, ok := target.Client.(provider.WebSearcher); ok {
-			fallbackPrep, err = prepareResponsesWebSearchFallback(body)
-			if err != nil {
-				apiError(w, 400, err.Error())
-				return
-			}
-			body = fallbackPrep.body
-			if fallbackPrep.active {
-				fallbackSearcher = searcher
-			}
-		}
+	agent, vision := detectTurnFlags(endpoint, envelope)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stop := context.AfterFunc(target.ctx, cancel)
+	defer stop()
+	stopProfile := context.AfterFunc(profileCtx, cancel)
+	defer stopProfile()
+	// Remove the upload deadline before waiting on a long-running model stream.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+
+	call := apiCall{
+		ctx:           ctx,
+		profileID:     profileID,
+		endpoint:      endpoint,
+		envelopeModel: envelope.Model,
+		model:         model,
+		target:        target,
+		body:          body,
+		stream:        envelope.Stream,
+		vision:        vision,
+		agent:         agent,
+		classifier:    route.classifier || classifierRequest,
 	}
-	if !fallbackPrep.active && converted && !countTokens {
-		if convertedToInteractions {
-			body, stream, interactionsTrampoline, err = messagesToInteractionsRequest(body, model.Model)
-			if err != nil {
-				apiError(w, 400, err.Error())
-				return
-			}
-			endpoint = "/interactions"
-		} else {
-			body, stream, messagesSearch, err = convertMessagesRequest(body, model.Model, route.classifier || classifierRequest)
-			if err != nil {
-				apiError(w, 400, err.Error())
-				return
-			}
-			endpoint = "/responses"
-		}
+	switch protocol {
+	case "/v1/messages":
+		s.serveMessages(w, r, call)
+	case "/responses":
+		s.serveResponses(w, r, call)
+	default:
+		s.servePassthrough(w, r, call)
 	}
-	if !fallbackPrep.active && reverse {
-		if reverseToInteractions {
-			body, stream, bridge, err = responsesToInteractionsRequest(body, model.Model)
-			if err != nil {
-				apiError(w, 400, err.Error())
-				return
-			}
-			endpoint = "/interactions"
-		} else {
-			body, stream, bridge, err = responsesToMessages(body, model.Model)
-			if err != nil {
-				apiError(w, 400, err.Error())
-				return
-			}
-			endpoint = "/v1/messages"
-		}
-	}
-	if !fallbackPrep.active && protocol == "/responses" && !reverse {
-		fields, decodeErr := decodeObject(body)
-		if decodeErr != nil {
-			apiError(w, 400, decodeErr.Error())
-			return
-		}
-		toolSearch, err = normalizeResponsesTools(fields, toolSearchOptions{native: usesNativeToolSearch(model.Model.ID)})
-		if err != nil {
-			apiError(w, 400, err.Error())
-			return
-		}
-		if toolSearch != nil {
-			body, err = json.Marshal(fields)
-			if err != nil {
-				apiError(w, 400, err.Error())
-				return
-			}
-		}
-	}
-	agent := false
-	vision := hasImages(envelope.Input)
+}
+
+type apiEnvelope struct {
+	Model    string          `json:"model"`
+	Stream   bool            `json:"stream"`
+	Input    json.RawMessage `json:"input"`
+	Messages []struct {
+		Role    string          `json:"role"`
+		Content json.RawMessage `json:"content"`
+	} `json:"messages"`
+}
+
+type apiCall struct {
+	ctx           context.Context
+	profileID     string
+	endpoint      string
+	envelopeModel string
+	model         Model
+	target        *entry
+	body          []byte
+	stream        bool
+	vision        bool
+	agent         bool
+	classifier    bool
+}
+
+func detectTurnFlags(endpoint string, envelope apiEnvelope) (agent, vision bool) {
+	vision = hasImages(envelope.Input)
 	for _, message := range envelope.Messages {
 		vision = vision || hasImages(message.Content)
 	}
@@ -498,85 +469,144 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 	if endpoint == "/responses/compact" {
 		agent = true
 	}
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	stop := context.AfterFunc(target.ctx, cancel)
-	defer stop()
-	stopProfile := context.AfterFunc(profileCtx, cancel)
-	defer stopProfile()
-	// Remove the upload deadline before waiting on a long-running model stream.
-	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
-	if fallbackPrep.active {
+	return agent, vision
+}
+
+func betaQueryString(r *http.Request) string {
+	if beta := r.URL.Query().Get("beta"); beta == "true" {
 		query := url.Values{}
-		if !reverse {
-			if beta := r.URL.Query().Get("beta"); beta == "true" {
-				query.Set("beta", beta)
-			}
-		}
-			s.serveResponsesWebSearchFallback(w, responsesRoundParams{
-				ctx:           ctx,
-				reqHeader:     r.Header,
-				rawQuery:      query.Encode(),
-				envelopeModel: envelope.Model,
-				model:         model,
-				target:        target,
-				profileID:     profileID,
-				vision:        vision,
-				agent:         agent,
-			}, fallbackPrep, fallbackSearcher, stream)
-			return
-		}
-	if countTokens {
-		target.writeCountTokens(w, r, ctx, model.Model, provider.RawRequest{Body: body, Header: r.Header,
-			ConversationID: conversationID(profileID+":"+model.ProviderID, r.Header), AgentInitiated: agent, Vision: vision})
+		query.Set("beta", beta)
+		return query.Encode()
+	}
+	return ""
+}
+
+func stripBridgeHeaders(src http.Header, stripOpenAI bool) http.Header {
+	header := src.Clone()
+	header.Del("Anthropic-Version")
+	header.Del("Anthropic-Beta")
+	if stripOpenAI {
+		header.Del("OpenAI-Beta")
+	}
+	return header
+}
+
+func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, call apiCall) {
+	if call.endpoint == "/v1/messages/count_tokens" {
+		call.target.writeCountTokens(w, r, call.ctx, call.model.Model, provider.RawRequest{
+			Body:           call.body,
+			Header:         r.Header,
+			ConversationID: conversationID(call.profileID+":"+call.model.ProviderID, r.Header),
+			AgentInitiated: call.agent,
+			Vision:         call.vision,
+		})
 		return
 	}
-	query := url.Values{}
-	header := r.Header
-	if converted || reverse {
-		header = r.Header.Clone()
-		header.Del("Anthropic-Version")
-		header.Del("Anthropic-Beta")
-		if reverse {
-			header.Del("OpenAI-Beta")
-		}
-	} else if beta := r.URL.Query().Get("beta"); beta == "true" {
-		query.Set("beta", beta)
+	if supports(call.model.Model, "/v1/messages") {
+		s.servePassthrough(w, r, call)
+		return
 	}
-	response := forwardUpstream(ctx, w, target, model.ProviderID, provider.RawRequest{
+	toInteractions := !supports(call.model.Model, "/responses")
+	var (
+		body       []byte
+		stream     bool
+		trampoline *deferredToolTrampoline
+		search     *messagesSearchContext
+		endpoint   string
+		err        error
+	)
+	if toInteractions {
+		body, stream, trampoline, err = messagesToInteractionsRequest(call.body, call.model.Model)
+		endpoint = "/interactions"
+	} else {
+		body, stream, search, err = convertMessagesRequest(call.body, call.model.Model, call.classifier)
+		endpoint = "/responses"
+	}
+	if err != nil {
+		apiError(w, 400, err.Error())
+		return
+	}
+	response := forwardUpstream(call.ctx, w, call.target, call.model.ProviderID, provider.RawRequest{
 		Endpoint:       endpoint,
-		RawQuery:       query.Encode(),
 		Body:           body,
-		Header:         header,
-		ConversationID: conversationID(profileID+":"+model.ProviderID, r.Header),
-		AgentInitiated: agent,
-		Vision:         vision,
+		Header:         stripBridgeHeaders(r.Header, false),
+		ConversationID: conversationID(call.profileID+":"+call.model.ProviderID, r.Header),
+		AgentInitiated: call.agent,
+		Vision:         call.vision,
 		Stream:         stream,
 	}, apiError)
 	if response == nil {
 		return
 	}
 	defer response.Body.Close()
-	if converted {
-		if convertedToInteractions {
-			writeInteractionsMessagesResponse(w, response, envelope.Model, model.Model.ID, stream, interactionsTrampoline)
-			return
+	if toInteractions {
+		writeInteractionsMessagesResponse(w, response, call.envelopeModel, call.model.Model.ID, stream, trampoline)
+		return
+	}
+	writeMessagesResponse(w, response, call.envelopeModel, stream, search)
+}
+
+func (s *Server) serveResponses(w http.ResponseWriter, r *http.Request, call apiCall) {
+	body := call.body
+	var fallbackSearcher provider.WebSearcher
+	var fallbackPrep responsesWebSearchPrep
+	if call.endpoint == "/responses" && !provider.SupportsNativeSearch(call.model.Model) {
+		if searcher, ok := call.target.Client.(provider.WebSearcher); ok {
+			var err error
+			fallbackPrep, err = prepareResponsesWebSearchFallback(body)
+			if err != nil {
+				apiError(w, 400, err.Error())
+				return
+			}
+			body = fallbackPrep.body
+			if fallbackPrep.active {
+				fallbackSearcher = searcher
+			}
 		}
-		writeMessagesResponse(w, response, envelope.Model, stream, messagesSearch)
+	}
+	reverse := call.endpoint == "/responses" && !supports(call.model.Model, "/responses")
+	rawQuery := ""
+	if !reverse {
+		rawQuery = betaQueryString(r)
+	}
+	params := responsesRoundParams{
+		ctx:           call.ctx,
+		endpoint:      call.endpoint,
+		reqHeader:     r.Header,
+		rawQuery:      rawQuery,
+		envelopeModel: call.envelopeModel,
+		model:         call.model,
+		target:        call.target,
+		profileID:     call.profileID,
+		vision:        call.vision,
+		agent:         call.agent,
+	}
+	if fallbackPrep.active {
+		s.serveResponsesWebSearchFallback(w, params, fallbackPrep, fallbackSearcher, call.stream)
 		return
 	}
-	if reverse {
-		if reverseToInteractions {
-			writeInteractionsResponsesResponse(w, response, envelope.Model, model.Model.ID, stream, bridge)
-			return
-		}
-		writeResponsesResponse(w, response, envelope.Model, stream, bridge)
+	s.executeSingleResponsesRound(w, params, body, call.stream, apiError)
+}
+
+func (s *Server) servePassthrough(w http.ResponseWriter, r *http.Request, call apiCall) {
+	response := forwardUpstream(call.ctx, w, call.target, call.model.ProviderID, provider.RawRequest{
+		Endpoint:       call.endpoint,
+		RawQuery:       betaQueryString(r),
+		Body:           call.body,
+		Header:         r.Header,
+		ConversationID: conversationID(call.profileID+":"+call.model.ProviderID, r.Header),
+		AgentInitiated: call.agent,
+		Vision:         call.vision,
+		Stream:         call.stream,
+	}, apiError)
+	if response == nil {
 		return
 	}
-	if toolSearch != nil {
-		writeToolSearchResponse(w, response, toolSearch)
-		return
-	}
+	defer response.Body.Close()
+	copyStreamingResponse(w, response)
+}
+
+func copyStreamingResponse(w http.ResponseWriter, response *http.Response) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(response.StatusCode)
 	controller := http.NewResponseController(w)

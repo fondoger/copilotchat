@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -260,6 +259,7 @@ func resetForcedWebSearchToolChoice(src object, syntheticName string) {
 
 type responsesRoundParams struct {
 	ctx           context.Context
+	endpoint      string
 	reqHeader     http.Header
 	rawQuery      string
 	envelopeModel string
@@ -480,7 +480,7 @@ func (s *Server) serveResponsesWebSearchFallback(w http.ResponseWriter, params r
 
 func (s *Server) runNonStreamingSearchRound(st *webSearchFallbackState, round int, roundParams responsesRoundParams, roundBody []byte) bool {
 	rec := newResponseRecorder()
-	s.executeSingleResponsesRound(rec, roundParams, roundBody, false)
+	s.executeSingleResponsesRound(rec, roundParams, roundBody, false, writeResponsesError)
 	if rec.status >= 400 {
 		if round == 0 {
 			rec.writeTo(st.w)
@@ -562,7 +562,7 @@ func (s *Server) runNonStreamingSearchRound(st *webSearchFallbackState, round in
 
 func (s *Server) runStreamingSearchRound(st *webSearchFallbackState, round int, roundParams responsesRoundParams, roundBody []byte) bool {
 	interceptor := newSSERoundInterceptor(st.emitter, &st.clientOutput, &st.finalRespID, st.prep.syntheticName, round == 0)
-	s.executeSingleResponsesRound(interceptor, roundParams, roundBody, true)
+	s.executeSingleResponsesRound(interceptor, roundParams, roundBody, true, writeResponsesError)
 	interceptor.flushPending()
 
 	if interceptor.status >= 400 {
@@ -1113,9 +1113,12 @@ func (s *sseRoundInterceptor) handleEvent(ev object) {
 	}
 }
 
-func (s *Server) executeSingleResponsesRound(w http.ResponseWriter, params responsesRoundParams, body []byte, stream bool) {
-	endpoint := "/responses"
-	reverse := !supports(params.model.Model, "/responses")
+func (s *Server) executeSingleResponsesRound(w http.ResponseWriter, params responsesRoundParams, body []byte, stream bool, writeErr func(http.ResponseWriter, int, string)) {
+	endpoint := params.endpoint
+	if endpoint == "" {
+		endpoint = "/responses"
+	}
+	reverse := endpoint == "/responses" && !supports(params.model.Model, "/responses")
 	reverseToInteractions := reverse && !supports(params.model.Model, "/v1/messages")
 
 	var bridge *responsesBridge
@@ -1124,34 +1127,30 @@ func (s *Server) executeSingleResponsesRound(w http.ResponseWriter, params respo
 	if reverse {
 		if reverseToInteractions {
 			body, stream, bridge, err = responsesToInteractionsRequest(body, params.model.Model)
-			if err != nil {
-				writeResponsesError(w, 400, err.Error())
-				return
-			}
 			endpoint = "/interactions"
 		} else {
 			body, stream, bridge, err = responsesToMessages(body, params.model.Model)
-			if err != nil {
-				writeResponsesError(w, 400, err.Error())
-				return
-			}
 			endpoint = "/v1/messages"
+		}
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
 		}
 	} else {
 		fields, decodeErr := decodeObject(body)
 		if decodeErr != nil {
-			writeResponsesError(w, 400, decodeErr.Error())
+			writeErr(w, 400, decodeErr.Error())
 			return
 		}
 		toolSearch, err = normalizeResponsesTools(fields, toolSearchOptions{native: usesNativeToolSearch(params.model.Model.ID)})
 		if err != nil {
-			writeResponsesError(w, 400, err.Error())
+			writeErr(w, 400, err.Error())
 			return
 		}
 		if toolSearch != nil {
 			body, err = json.Marshal(fields)
 			if err != nil {
-				writeResponsesError(w, 400, err.Error())
+				writeErr(w, 400, err.Error())
 				return
 			}
 		}
@@ -1159,10 +1158,7 @@ func (s *Server) executeSingleResponsesRound(w http.ResponseWriter, params respo
 
 	header := params.reqHeader
 	if reverse {
-		header = params.reqHeader.Clone()
-		header.Del("Anthropic-Version")
-		header.Del("Anthropic-Beta")
-		header.Del("OpenAI-Beta")
+		header = stripBridgeHeaders(params.reqHeader, true)
 	}
 
 	response := forwardUpstream(params.ctx, w, params.target, params.model.ProviderID, provider.RawRequest{
@@ -1174,7 +1170,7 @@ func (s *Server) executeSingleResponsesRound(w http.ResponseWriter, params respo
 		AgentInitiated: params.agent,
 		Vision:         params.vision,
 		Stream:         stream,
-	}, writeResponsesError)
+	}, writeErr)
 	if response == nil {
 		return
 	}
@@ -1192,7 +1188,5 @@ func (s *Server) executeSingleResponsesRound(w http.ResponseWriter, params respo
 		writeToolSearchResponse(w, response, toolSearch)
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(response.StatusCode)
-	_, _ = io.Copy(w, response.Body)
+	copyStreamingResponse(w, response)
 }
