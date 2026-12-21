@@ -46,6 +46,9 @@ func CodexCatalog(models []Model) []byte {
 			"truncation_policy":                    map[string]any{"mode": "bytes", "limit": 10000},
 			"experimental_supported_tools":         []string{}, "input_modalities": modalities,
 		}
+		if m.Tools {
+			row["apply_patch_tool_type"] = "freeform"
+		}
 		if len(efforts) > 0 {
 			row["default_reasoning_level"] = efforts[0]["effort"]
 			if slices.Contains(m.ThinkingEfforts, "medium") {

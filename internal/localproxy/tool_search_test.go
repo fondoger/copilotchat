@@ -308,3 +308,102 @@ func TestCodexDiscoveryMessagesSSE(t *testing.T) {
 		})
 	}
 }
+
+func TestLowerCustomToolsRequestAndChoice(t *testing.T) {
+	applyPatchTool := object{
+		"type":        "custom",
+		"name":        "apply_patch",
+		"description": "The `apply_patch` tool can be used to edit files.",
+		"format":      object{"type": "grammar", "syntax": "lark", "definition": "start: /.+/"},
+	}
+	for _, allowed := range []bool{false, true} {
+		choice := object{"type": "custom", "name": "apply_patch"}
+		if allowed {
+			choice = object{"type": "allowed_tools", "mode": "required", "tools": []any{choice}}
+		}
+		src := object{
+			"input": []any{
+				object{"role": "user", "content": "Edit a file"},
+				object{"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_1", "name": "apply_patch", "input": "*** Begin Patch\n*** End Patch"},
+				object{"type": "custom_tool_call_output", "id": "ctco_1", "call_id": "call_1", "name": "apply_patch", "output": "ok"},
+			},
+			"tools":       []any{applyPatchTool, object{"type": "function", "name": "shell", "parameters": object{"type": "object"}}},
+			"tool_choice": choice,
+		}
+		c, err := normalizeResponsesTools(src, toolSearchOptions{lowerCustom: true})
+		if err != nil || c == nil || !c.lowerCustom {
+			t.Fatal(c, err)
+		}
+		tools := array(src["tools"])
+		lowered := obj(tools[0])
+		if lowered["type"] != "function" || lowered["name"] != "apply_patch" || lowered["format"] != nil {
+			t.Fatal(lowered)
+		}
+		if !strings.Contains(text(lowered["description"]), "Input format (lark):\nstart: /.+/") {
+			t.Fatal(lowered["description"])
+		}
+		if obj(obj(lowered["parameters"])["properties"])["input"] == nil {
+			t.Fatal(lowered["parameters"])
+		}
+		input := array(src["input"])
+		call := obj(input[1])
+		if call["type"] != "function_call" || call["name"] != "apply_patch" || call["id"] != nil || call["input"] != nil {
+			t.Fatal(call)
+		}
+		if raw, err := decodeCustomToolInput(text(call["arguments"])); err != nil || raw != "*** Begin Patch\n*** End Patch" {
+			t.Fatal(raw, err, call)
+		}
+		out := obj(input[2])
+		if out["type"] != "function_call_output" || out["call_id"] != "call_1" || out["id"] != nil || out["name"] != nil || out["output"] != "ok" {
+			t.Fatal(out)
+		}
+		mappedChoice := obj(src["tool_choice"])
+		if allowed {
+			mappedChoice = obj(array(mappedChoice["tools"])[0])
+		}
+		if mappedChoice["type"] != "function" || mappedChoice["name"] != "apply_patch" {
+			t.Fatal(src["tool_choice"])
+		}
+	}
+
+	// Reject unsupported custom tool format, non-string custom history input, and stateful/background requests.
+	for _, invalid := range []object{
+		{"input": "hi", "tools": []any{object{"type": "custom", "name": "apply_patch", "format": object{"type": "grammar", "syntax": "ebnf", "definition": "x"}}}},
+		{"input": []any{object{"type": "custom_tool_call", "call_id": "c1", "name": "apply_patch", "input": 123}}},
+		{"input": "hi", "tools": []any{applyPatchTool}, "previous_response_id": "resp_prev"},
+		{"input": "hi", "tools": []any{applyPatchTool}, "background": true},
+	} {
+		if _, err := normalizeResponsesTools(invalid, toolSearchOptions{lowerCustom: true}); err == nil {
+			t.Fatal("accepted invalid custom tool lowering request", invalid)
+		}
+	}
+
+	// Compact response restoration maps lowered custom call outputs back to custom_tool_call_output.
+	compactSrc := object{
+		"input": []any{
+			object{"type": "custom_tool_call", "call_id": "call_c1", "name": "apply_patch", "input": "*** Begin Patch\n*** End Patch"},
+			object{"type": "custom_tool_call_output", "call_id": "call_c1", "output": "ok"},
+		},
+		"tools": []any{applyPatchTool},
+	}
+	c, err := normalizeResponsesTools(compactSrc, toolSearchOptions{lowerCustom: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	compactReply := object{
+		"object": "response.compaction",
+		"output": []any{
+			object{"type": "function_call", "id": "fc_c1", "call_id": "call_c1", "name": "apply_patch", "arguments": `{"input":"*** Begin Patch\n*** End Patch"}`, "status": "completed"},
+			object{"type": "function_call_output", "call_id": "call_c1", "output": "ok"},
+			object{"type": "function_call_output", "call_id": "call_other", "output": "shell out"},
+		},
+	}
+	mutated, err := restoreToolSearchResponse(compactReply, c)
+	if err != nil || !mutated {
+		t.Fatal(mutated, err)
+	}
+	out := array(compactReply["output"])
+	if obj(out[0])["type"] != "custom_tool_call" || obj(out[1])["type"] != "custom_tool_call_output" || obj(out[2])["type"] != "function_call_output" {
+		t.Fatal(out)
+	}
+}
