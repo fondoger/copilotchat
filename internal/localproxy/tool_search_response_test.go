@@ -361,11 +361,15 @@ func TestLoweredCustomToolNativeJSONAndSSE(t *testing.T) {
 		})
 	}
 
-	// Status-less added placeholder, truncated incomplete response, and subsequent non-lowered item reusing output_index=0.
+	// Status-less added placeholder, truncated arguments.done -> incomplete done,
+	// consecutive lowered custom calls reusing output_index=0, and a subsequent non-lowered call reusing output_index=0.
 	reusedStream := reverseSSE(
-		object{"type": "response.output_item.added", "output_index": 0, "item": object{"type": "function_call", "id": "fc_p", "call_id": "call_p", "name": "apply_patch", "arguments": ""}},
-		object{"type": "response.function_call_arguments.delta", "item_id": "fc_p", "output_index": 0, "delta": `{"input":"*** Begin`},
-		object{"type": "response.output_item.done", "output_index": 0, "item": object{"type": "function_call", "id": "fc_p", "call_id": "call_p", "name": "apply_patch", "arguments": `{"input":"*** Begin`, "status": "incomplete"}},
+		object{"type": "response.output_item.added", "output_index": 0, "item": object{"type": "function_call", "id": "fc_p1", "call_id": "call_p1", "name": "apply_patch", "arguments": ""}},
+		object{"type": "response.function_call_arguments.delta", "item_id": "fc_p1", "output_index": 0, "delta": `{"input":"*** Begin`},
+		object{"type": "response.function_call_arguments.done", "item_id": "fc_p1", "output_index": 0, "arguments": `{"input":"*** Begin`},
+		object{"type": "response.output_item.done", "output_index": 0, "item": object{"type": "function_call", "id": "fc_p1", "call_id": "call_p1", "name": "apply_patch", "arguments": `{"input":"*** Begin`, "status": "incomplete"}},
+		object{"type": "response.output_item.added", "output_index": 0, "item": object{"type": "function_call", "id": "fc_p2", "call_id": "call_p2", "name": "apply_patch", "arguments": ""}},
+		object{"type": "response.output_item.done", "output_index": 0, "item": object{"type": "function_call", "id": "fc_p2", "call_id": "call_p2", "name": "apply_patch", "arguments": string(argsJSON), "status": "completed"}},
 		object{"type": "response.output_item.added", "output_index": 0, "item": object{"type": "function_call", "id": "fc_s", "call_id": "call_s", "name": "shell", "arguments": ""}},
 		object{"type": "response.function_call_arguments.delta", "item_id": "fc_s", "output_index": 0, "delta": `{"cmd":"ls"}`},
 		object{"type": "response.function_call_arguments.done", "item_id": "fc_s", "output_index": 0, "arguments": `{"cmd":"ls"}`},
@@ -374,13 +378,16 @@ func TestLoweredCustomToolNativeJSONAndSSE(t *testing.T) {
 	w = httptest.NewRecorder()
 	writeToolSearchResponse(w, toolSearchNativeReply(reusedStream, "text/event-stream"), c)
 	reusedEvents := toolSearchNativeEvents(t, w.Body.String())
-	var sawShellDelta, sawShellDone, sawIncompletePatch bool
+	var sawShellDelta, sawShellDone, sawIncompletePatch, sawSecondPatchInput bool
 	for _, ev := range reusedEvents {
 		if ev["type"] == "error" {
 			t.Fatal("unexpected SSE error", reusedEvents)
 		}
 		if ev["type"] == "response.output_item.done" && obj(ev["item"])["type"] == "custom_tool_call" && obj(ev["item"])["status"] == "incomplete" {
 			sawIncompletePatch = true
+		}
+		if ev["type"] == "response.custom_tool_call_input.done" && ev["item_id"] == "ctc_p2" && ev["input"] == patch {
+			sawSecondPatchInput = true
 		}
 		if ev["type"] == "response.function_call_arguments.delta" && ev["item_id"] == "fc_s" {
 			sawShellDelta = true
@@ -389,8 +396,8 @@ func TestLoweredCustomToolNativeJSONAndSSE(t *testing.T) {
 			sawShellDone = true
 		}
 	}
-	if !sawIncompletePatch || !sawShellDelta || !sawShellDone {
-		t.Fatalf("missing expected events: incomplete=%v shellDelta=%v shellDone=%v events=%v", sawIncompletePatch, sawShellDelta, sawShellDone, reusedEvents)
+	if !sawIncompletePatch || !sawSecondPatchInput || !sawShellDelta || !sawShellDone {
+		t.Fatalf("missing expected events: incomplete=%v secondPatch=%v shellDelta=%v shellDone=%v events=%v", sawIncompletePatch, sawSecondPatchInput, sawShellDelta, sawShellDone, reusedEvents)
 	}
 
 	// Malformed custom arguments report 502 / SSE error.

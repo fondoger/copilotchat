@@ -92,11 +92,11 @@ func decodeLoweredCustomInput(raw any, status string, final bool) (string, error
 	if !ok {
 		return "", errors.New("custom tool function arguments must be JSON text")
 	}
-	if inProgress && (args == "" || args == "{}") {
-		return "", nil
-	}
 	value, err := decodeCustomToolInput(args)
 	if err != nil {
+		if inProgress {
+			return "", nil
+		}
 		if status == "incomplete" {
 			return args, nil
 		}

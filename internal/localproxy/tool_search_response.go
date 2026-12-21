@@ -147,7 +147,8 @@ func customInputEvents(itemID, callID string, outputIndex any, hasIndex bool, ra
 
 func (s *toolSearchResponseStream) restoreEvent(event object) (streamEventAction, error) {
 	kind := text(event["type"])
-	rawIndex, hasIndex := event["output_index"]
+	rawIndex := event["output_index"]
+	_, hasIndex := rawIndex.(json.Number)
 	index := number(rawIndex)
 	var action streamEventAction
 	if kind == "response.output_item.added" || kind == "response.output_item.done" {
@@ -162,7 +163,10 @@ func (s *toolSearchResponseStream) restoreEvent(event object) (streamEventAction
 			action.mutated = action.mutated || mutated
 			restoredKind := text(item["type"])
 			if originalKind == "function_call" && (restoredKind == "tool_search_call" || restoredKind == "custom_tool_call") {
-				entry := s.lookup(originalID, index, hasIndex)
+				var entry *loweredStreamItem
+				if kind == "response.output_item.done" {
+					entry = s.lookup(originalID, index, hasIndex)
+				}
 				if entry == nil {
 					entry = &loweredStreamItem{kind: restoredKind}
 				}
@@ -177,7 +181,11 @@ func (s *toolSearchResponseStream) restoreEvent(event object) (streamEventAction
 					s.ids[originalID] = entry
 				}
 				if hasIndex {
-					s.indexes[index] = entry
+					if kind == "response.output_item.done" {
+						delete(s.indexes, index)
+					} else {
+						s.indexes[index] = entry
+					}
 				}
 				if kind == "response.output_item.done" && restoredKind == "custom_tool_call" && !entry.doneSent {
 					entry.doneSent = true
@@ -196,9 +204,11 @@ func (s *toolSearchResponseStream) restoreEvent(event object) (streamEventAction
 			if entry.kind == "tool_search_call" {
 				return streamEventAction{drop: true}, nil
 			}
-			rawInput, err := decodeLoweredCustomInput(event["arguments"], text(event["status"]), true)
+			rawInput, err := decodeLoweredCustomInput(event["arguments"], "", true)
 			if err != nil {
-				return streamEventAction{}, err
+				// Defer truncated or malformed arguments to output_item.done,
+				// which knows whether the item is incomplete or completed.
+				return streamEventAction{drop: true}, nil
 			}
 			entry.doneSent = true
 			callID := entry.callID
