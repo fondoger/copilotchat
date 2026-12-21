@@ -13,6 +13,9 @@ func TestCodexCatalogSearchCapability(t *testing.T) {
 		want  bool
 	}{
 		{"opaque-gpt-alias", provider.Model{ID: "GPT-upstream", Endpoint: "/responses", Tools: true}, true},
+		{"gpt-5-native", provider.Model{ID: "gpt-5.4", Endpoint: "/responses", Tools: true}, true},
+		{"legacy-gpt-4", provider.Model{ID: "gpt-4.1", Endpoint: "/responses", Tools: true}, false},
+		{"gpt-oss", provider.Model{ID: "gpt-oss-120b", Endpoint: "/responses", Tools: true}, false},
 		{"gpt-public-alias", provider.Model{ID: "grok-4.7", Endpoint: "/responses", Tools: true}, false},
 		{"other-responses", provider.Model{ID: "mai-code", Endpoint: "/responses", Tools: true}, false},
 		{"messages-tools", provider.Model{ID: "claude", Endpoint: "/v1/messages", Tools: true}, true},

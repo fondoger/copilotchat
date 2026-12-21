@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 )
@@ -25,7 +24,7 @@ func writeToolSearchResponse(w http.ResponseWriter, response *http.Response, c *
 	if isEventStream(response) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(response.StatusCode)
-		s := toolSearchResponseStream{w: w, context: c, ids: map[string]*loweredStreamItem{}, indexes: map[string]*loweredStreamItem{}}
+		s := toolSearchResponseStream{w: w, context: c, ids: map[string]*loweredStreamItem{}, indexes: map[int]*loweredStreamItem{}}
 		if err := s.write(response.Body); err != nil && !s.writeFailed {
 			// The headers may already have been sent. Report invalid arguments or
 			// malformed upstream frames as a diagnostic SSE event, not HTTP JSON.
@@ -38,7 +37,7 @@ func writeToolSearchResponse(w http.ResponseWriter, response *http.Response, c *
 		writeResponsesError(w, http.StatusBadGateway, errMsg)
 		return
 	}
-	if err := restoreToolSearchResponse(body, c); err != nil {
+	if _, err := restoreToolSearchResponse(body, c); err != nil {
 		writeResponsesError(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -50,34 +49,41 @@ func writeToolSearchResponse(w http.ResponseWriter, response *http.Response, c *
 // Restore response and compact-response output arrays, including responses
 // nested in event/envelope objects. Output item payloads (arguments, text, etc.)
 // are opaque: they are not response envelopes themselves.
-func restoreToolSearchResponse(value any, c *toolSearchContext) error {
+func restoreToolSearchResponse(value any, c *toolSearchContext) (bool, error) {
 	if c == nil {
-		return nil
+		return false, nil
 	}
+	mutated := false
 	switch value := value.(type) {
 	case map[string]any:
 		for _, item := range array(value["output"]) {
 			if item := obj(item); item != nil {
-				if err := c.restoreOutputItem(item); err != nil {
-					return err
+				changed, err := c.restoreItem(item, true)
+				if err != nil {
+					return false, err
 				}
+				mutated = mutated || changed
 			}
 		}
 		for key, child := range value {
 			if key != "output" {
-				if err := restoreToolSearchResponse(child, c); err != nil {
-					return err
+				changed, err := restoreToolSearchResponse(child, c)
+				if err != nil {
+					return false, err
 				}
+				mutated = mutated || changed
 			}
 		}
 	case []any:
 		for _, child := range value {
-			if err := restoreToolSearchResponse(child, c); err != nil {
-				return err
+			changed, err := restoreToolSearchResponse(child, c)
+			if err != nil {
+				return false, err
 			}
+			mutated = mutated || changed
 		}
 	}
-	return nil
+	return mutated, nil
 }
 
 type loweredStreamItem struct {
@@ -87,22 +93,28 @@ type loweredStreamItem struct {
 	doneSent bool
 }
 
+type streamEventAction struct {
+	before  []object
+	drop    bool
+	mutated bool
+}
+
 type toolSearchResponseStream struct {
 	w           http.ResponseWriter
 	context     *toolSearchContext
 	ids         map[string]*loweredStreamItem
-	indexes     map[string]*loweredStreamItem
+	indexes     map[int]*loweredStreamItem
 	writeFailed bool
 }
 
-func (s *toolSearchResponseStream) lookup(itemID string, outputIndex any, hasIndex bool) *loweredStreamItem {
+func (s *toolSearchResponseStream) lookup(itemID string, index int, hasIndex bool) *loweredStreamItem {
 	if itemID != "" {
 		if entry := s.ids[itemID]; entry != nil {
 			return entry
 		}
 	}
 	if hasIndex {
-		return s.indexes[fmt.Sprint(outputIndex)]
+		return s.indexes[index]
 	}
 	return nil
 }
@@ -133,21 +145,24 @@ func customInputEvents(itemID, callID string, outputIndex any, hasIndex bool, ra
 	return events
 }
 
-func (s *toolSearchResponseStream) restoreEvent(event object) ([]object, bool, error) {
+func (s *toolSearchResponseStream) restoreEvent(event object) (streamEventAction, error) {
 	kind := text(event["type"])
-	outputIndex, hasIndex := event["output_index"]
-	var extra []object
+	rawIndex, hasIndex := event["output_index"]
+	index := number(rawIndex)
+	var action streamEventAction
 	if kind == "response.output_item.added" || kind == "response.output_item.done" {
 		item := obj(event["item"])
 		if item != nil && s.context != nil {
 			originalKind := text(item["type"])
 			originalID := text(item["id"])
-			if err := s.context.restoreOutputItem(item); err != nil {
-				return nil, false, err
+			mutated, err := s.context.restoreItem(item, kind == "response.output_item.done")
+			if err != nil {
+				return streamEventAction{}, err
 			}
+			action.mutated = action.mutated || mutated
 			restoredKind := text(item["type"])
 			if originalKind == "function_call" && (restoredKind == "tool_search_call" || restoredKind == "custom_tool_call") {
-				entry := s.lookup(originalID, outputIndex, hasIndex)
+				entry := s.lookup(originalID, index, hasIndex)
 				if entry == nil {
 					entry = &loweredStreamItem{kind: restoredKind}
 				}
@@ -162,48 +177,52 @@ func (s *toolSearchResponseStream) restoreEvent(event object) ([]object, bool, e
 					s.ids[originalID] = entry
 				}
 				if hasIndex {
-					s.indexes[fmt.Sprint(outputIndex)] = entry
+					s.indexes[index] = entry
 				}
 				if kind == "response.output_item.done" && restoredKind == "custom_tool_call" && !entry.doneSent {
 					entry.doneSent = true
-					extra = customInputEvents(entry.id, entry.callID, outputIndex, hasIndex, text(item["input"]))
+					action.before = customInputEvents(entry.id, entry.callID, rawIndex, hasIndex, text(item["input"]))
 				}
+			} else if hasIndex {
+				delete(s.indexes, index)
 			}
 		}
 	}
-	if entry := s.lookup(text(event["item_id"]), outputIndex, hasIndex); entry != nil {
+	if entry := s.lookup(text(event["item_id"]), index, hasIndex); entry != nil {
 		if kind == "response.function_call_arguments.delta" {
-			return nil, true, nil
+			return streamEventAction{drop: true}, nil
 		}
 		if kind == "response.function_call_arguments.done" {
 			if entry.kind == "tool_search_call" {
-				return nil, true, nil
+				return streamEventAction{drop: true}, nil
 			}
-			args, ok := event["arguments"].(string)
-			if !ok {
-				return nil, false, errors.New("custom tool function arguments must be JSON text")
-			}
-			rawInput, err := decodeCustomToolInput(args)
+			rawInput, err := decodeLoweredCustomInput(event["arguments"], text(event["status"]), true)
 			if err != nil {
-				return nil, false, err
+				return streamEventAction{}, err
 			}
 			entry.doneSent = true
 			callID := entry.callID
 			if callID == "" {
 				callID = text(event["call_id"])
 			}
-			return customInputEvents(entry.id, callID, outputIndex, hasIndex, rawInput), true, nil
+			return streamEventAction{
+				before: customInputEvents(entry.id, callID, rawIndex, hasIndex, rawInput),
+				drop:   true,
+			}, nil
 		}
 		if entry.id != "" {
-			if _, ok := event["item_id"]; ok {
+			if cur, ok := event["item_id"]; ok && text(cur) != entry.id {
 				event["item_id"] = entry.id
+				action.mutated = true
 			}
 		}
 	}
-	if err := restoreToolSearchResponse(event["response"], s.context); err != nil {
-		return nil, false, err
+	if respMutated, err := restoreToolSearchResponse(event["response"], s.context); err != nil {
+		return streamEventAction{}, err
+	} else if respMutated {
+		action.mutated = true
 	}
-	return extra, false, nil
+	return action, nil
 }
 
 func (s *toolSearchResponseStream) write(r io.Reader) error {
@@ -212,34 +231,27 @@ func (s *toolSearchResponseStream) write(r io.Reader) error {
 		frame, readErr := readToolSearchFrame(reader)
 		if len(frame) != 0 {
 			var replacement []byte
-			var extra []object
-			suppressed := false
+			var action streamEventAction
 			// The shared parser owns data-line joining, JSON decoding, [DONE],
 			// and final-frame handling. Keep raw framing for untouched events.
 			if err := readResponseEvents(bytes.NewReader(frame), func(event object) error {
-				before, err := json.Marshal(event)
-				if err != nil {
+				var err error
+				action, err = s.restoreEvent(event)
+				if err != nil || action.drop || !action.mutated {
 					return err
 				}
-				extra, suppressed, err = s.restoreEvent(event)
-				if err != nil || suppressed {
-					return err
-				}
-				after, err := json.Marshal(event)
-				if err == nil && !bytes.Equal(before, after) {
-					replacement = after
-				}
+				replacement, err = json.Marshal(event)
 				return err
 			}); err != nil {
 				return err
 			}
-			for _, ev := range extra {
+			for _, ev := range action.before {
 				if err := writeSSEEvent(s.w, text(ev["type"]), ev); err != nil {
 					s.writeFailed = true
 					return err
 				}
 			}
-			if !suppressed {
+			if !action.drop {
 				if replacement != nil {
 					frame = replaceToolSearchFrameData(frame, replacement)
 				}

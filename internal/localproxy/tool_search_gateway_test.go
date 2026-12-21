@@ -204,7 +204,7 @@ func TestCustomToolLoweringThroughGateway(t *testing.T) {
 					return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"input_tokens":12}`))}, nil
 				}
 				src := parsed(t, string(r.Body))
-				if text(src["model"]) == "gpt-fixture" {
+				if text(src["model"]) == "gpt-5.4" || text(src["model"]) == "gpt-4.1" {
 					return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"r","object":"response","status":"completed","output":[]}`))}, nil
 				}
 				var item object
@@ -247,7 +247,8 @@ func TestCustomToolLoweringThroughGateway(t *testing.T) {
 				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {contentType}}, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
 			}}}}, map[string]Profile{"fixture": {ID: "fixture-id", Models: []Model{
 				{ProviderID: "p1", ID: "grok-4.7", Model: provider.Model{ID: "grok-4.7", Endpoint: "/responses", Tools: true}},
-				{ProviderID: "p1", ID: "gpt-fixture", Model: provider.Model{ID: "gpt-fixture", Endpoint: "/responses", Tools: true}},
+				{ProviderID: "p1", ID: "gpt-4.1", Model: provider.Model{ID: "gpt-4.1", Endpoint: "/responses", Tools: true}},
+				{ProviderID: "p1", ID: "gpt-5.4", Model: provider.Model{ID: "gpt-5.4", Endpoint: "/responses", Tools: true}},
 			}}})
 			if err := s.Start(0); err != nil {
 				t.Fatal(err)
@@ -319,13 +320,19 @@ func TestCustomToolLoweringThroughGateway(t *testing.T) {
 				t.Fatal("auxiliary endpoint did not lower custom history", auxIn)
 			}
 
-			// GPT native Responses passes custom tools through untouched.
+			// GPT-5+ native Responses passes custom tools through untouched; legacy GPT-4 lowers them.
 			if !streaming {
-				exchange("gpt-fixture")
+				exchange("gpt-5.4")
 				gptReq := <-calls
 				gptTool := obj(array(parsed(t, string(gptReq.Body))["tools"])[0])
 				if gptTool["type"] != "custom" || gptTool["format"] == nil {
-					t.Fatal("GPT native custom tool was unexpectedly lowered", gptTool)
+					t.Fatal("GPT-5+ native custom tool was unexpectedly lowered", gptTool)
+				}
+				exchange("gpt-4.1")
+				legacyReq := <-calls
+				legacyTool := obj(array(parsed(t, string(legacyReq.Body))["tools"])[0])
+				if legacyTool["type"] != "function" || legacyTool["format"] != nil {
+					t.Fatal("legacy GPT-4 custom tool was not lowered", legacyTool)
 				}
 			}
 		})
