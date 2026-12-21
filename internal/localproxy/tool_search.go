@@ -709,7 +709,7 @@ func rewriteToolChoice(c *responsesToolContext, src object, lowerCustom bool, ca
 		}
 		allowed := make([]any, 0, len(array(choice["tools"])))
 		for _, v := range array(choice["tools"]) {
-			mapped, err := rewriteSingleToolChoice(c, obj(v), lowerCustom, cat)
+			mapped, err := rewriteSingleToolChoice(c, obj(v), lowerCustom, cat, false)
 			if err != nil {
 				return err
 			}
@@ -720,7 +720,7 @@ func rewriteToolChoice(c *responsesToolContext, src object, lowerCustom bool, ca
 		src["tool_choice"] = choice
 		return nil
 	}
-	mapped, err := rewriteSingleToolChoice(c, choice, lowerCustom, cat)
+	mapped, err := rewriteSingleToolChoice(c, choice, lowerCustom, cat, true)
 	if err != nil {
 		return err
 	}
@@ -728,7 +728,7 @@ func rewriteToolChoice(c *responsesToolContext, src object, lowerCustom bool, ca
 	return nil
 }
 
-func rewriteSingleToolChoice(c *responsesToolContext, choice object, lowerCustom bool, cat *normalizedToolCatalog) (object, error) {
+func rewriteSingleToolChoice(c *responsesToolContext, choice object, lowerCustom bool, cat *normalizedToolCatalog, forced bool) (object, error) {
 	kind := text(choice["type"])
 	if kind != "function" && kind != "custom" && kind != "tool_search" {
 		return choice, nil
@@ -743,7 +743,9 @@ func rewriteSingleToolChoice(c *responsesToolContext, choice object, lowerCustom
 	}
 	choice = cloneToolObject(choice)
 	if c.trampoline != nil && !cat.directNames[alias] {
-		c.trampoline.forcedTool = alias
+		if forced {
+			c.trampoline.forcedTool = alias
+		}
 		choice["type"] = "function"
 		choice["name"] = c.trampoline.name
 		delete(choice, "namespace")
