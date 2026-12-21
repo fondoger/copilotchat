@@ -11,7 +11,7 @@ import (
 
 // writeToolSearchResponse keeps the native Responses transport: an upstream SSE
 // reply stays SSE, regardless of the request's stream flag.
-func writeToolSearchResponse(w http.ResponseWriter, response *http.Response, c *toolSearchContext) {
+func writeToolSearchResponse(w http.ResponseWriter, response *http.Response, c *responsesToolContext) {
 	w.Header().Set("Cache-Control", "no-store")
 	if contentType := response.Header.Get("Content-Type"); contentType != "" {
 		w.Header().Set("Content-Type", contentType)
@@ -49,7 +49,7 @@ func writeToolSearchResponse(w http.ResponseWriter, response *http.Response, c *
 // Restore response and compact-response output arrays, including responses
 // nested in event/envelope objects. Output item payloads (arguments, text, etc.)
 // are opaque: they are not response envelopes themselves.
-func restoreToolSearchResponse(value any, c *toolSearchContext) (bool, error) {
+func restoreToolSearchResponse(value any, c *responsesToolContext) (bool, error) {
 	if c == nil {
 		return false, nil
 	}
@@ -101,7 +101,7 @@ type streamEventAction struct {
 
 type toolSearchResponseStream struct {
 	w           http.ResponseWriter
-	context     *toolSearchContext
+	context     *responsesToolContext
 	ids         map[string]*loweredStreamItem
 	indexes     map[int]*loweredStreamItem
 	writeFailed bool

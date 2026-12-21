@@ -59,7 +59,7 @@ func TestMessagesNativeSearchReplay(t *testing.T) {
 func TestCodexNativeSearchPassThrough(t *testing.T) {
 	src := object{"tools": []any{discoveryTool()}, "input": searchHistory(), "tool_choice": object{"type": "function", "namespace": "crm", "name": "lookup"}}
 	before := copyMessagesObject(src)
-	c, err := normalizeResponsesTools(src, toolSearchOptions{native: true})
+	c, err := normalizeResponsesTools(src, responsesToolOptions{native: true})
 	if err != nil || c != nil || !reflect.DeepEqual(src, before) {
 		t.Fatal(src, c, err)
 	}
