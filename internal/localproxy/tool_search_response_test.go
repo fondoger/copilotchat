@@ -14,9 +14,9 @@ import (
 	"time"
 )
 
-func toolSearchResponseFixture(t *testing.T) (*toolSearchContext, string, string, string) {
+func toolSearchResponseFixture(t *testing.T) (*responsesToolContext, string, string, string) {
 	t.Helper()
-	c := newToolSearchContext()
+	c := newResponsesToolContext()
 	register := func(id toolIdentity) string {
 		t.Helper()
 		alias, err := c.register(id)
@@ -287,7 +287,7 @@ func TestToolSearchNativeStopsOnDownstreamFailure(t *testing.T) {
 }
 
 func TestLoweredCustomToolNativeJSONAndSSE(t *testing.T) {
-	c := newToolSearchContext()
+	c := newResponsesToolContext()
 	c.lowerCustom = true
 	if _, err := c.register(toolIdentity{name: "apply_patch", kind: "custom"}); err != nil {
 		t.Fatal(err)

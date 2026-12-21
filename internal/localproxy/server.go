@@ -609,7 +609,7 @@ func (s *Server) executeSingleResponsesRound(w http.ResponseWriter, call apiCall
 	reverseToInteractions := reverse && !supports(call.model.Model, "/v1/messages")
 
 	var bridge *responsesBridge
-	var toolSearch *toolSearchContext
+	var toolCtx *responsesToolContext
 	var err error
 	if reverse {
 		if reverseToInteractions {
@@ -630,12 +630,12 @@ func (s *Server) executeSingleResponsesRound(w http.ResponseWriter, call apiCall
 			return
 		}
 		native := usesNativeToolSearch(call.model.Model.ID)
-		toolSearch, err = normalizeResponsesTools(fields, toolSearchOptions{native: native, lowerCustom: !native})
+		toolCtx, err = normalizeResponsesTools(fields, responsesToolOptions{native: native, lowerCustom: !native})
 		if err != nil {
 			writeResponsesError(w, 400, err.Error())
 			return
 		}
-		if toolSearch != nil {
+		if toolCtx != nil {
 			body, err = json.Marshal(fields)
 			if err != nil {
 				writeResponsesError(w, 400, err.Error())
@@ -673,8 +673,8 @@ func (s *Server) executeSingleResponsesRound(w http.ResponseWriter, call apiCall
 		writeResponsesResponse(w, response, call.envelopeModel, stream, bridge)
 		return
 	}
-	if toolSearch != nil {
-		writeToolSearchResponse(w, response, toolSearch)
+	if toolCtx != nil {
+		writeToolSearchResponse(w, response, toolCtx)
 		return
 	}
 	copyStreamingResponse(w, response)

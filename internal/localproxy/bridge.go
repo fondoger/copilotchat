@@ -499,27 +499,23 @@ func mapMessagesToolChoice(choice object, allowWebSearch bool, formatTool func(n
 	return mapped, parallel, nil
 }
 
-func prepareResponsesRequest(body []byte, bridgeLabel string, toolOpts toolSearchOptions) (object, bool, *bridgeCache, *responsesBridge, error) {
+func prepareResponsesRequest(body []byte, bridgeLabel string) (object, bool, *bridgeCache, error) {
 	src, err := decodeObject(body)
 	if err != nil {
-		return nil, false, nil, nil, err
+		return nil, false, nil, err
 	}
 	stream, _ := src["stream"].(bool)
 	if err := validateResponsesUnsupported(src, bridgeLabel); err != nil {
-		return nil, false, nil, nil, err
+		return nil, false, nil, err
 	}
 	cache, err := newBridgeCache(src, false)
 	if err != nil {
-		return nil, false, nil, nil, err
+		return nil, false, nil, err
 	}
 	if err := cache.validateResponses(src); err != nil {
-		return nil, false, nil, nil, err
+		return nil, false, nil, err
 	}
-	tools, err := normalizeResponsesTools(src, toolOpts)
-	if err != nil {
-		return nil, false, nil, nil, err
-	}
-	return src, stream, cache, &responsesBridge{custom: map[string]bool{}, tools: tools}, nil
+	return src, stream, cache, nil
 }
 
 func responsesInputArray(src object) ([]any, error) {

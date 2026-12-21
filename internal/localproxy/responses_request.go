@@ -15,7 +15,7 @@ import (
 type responsesBridge struct {
 	custom          map[string]bool
 	pendingSearches map[string]bool
-	tools           *toolSearchContext
+	tools           *responsesToolContext
 	trampoline      *deferredToolTrampoline
 }
 
@@ -95,14 +95,26 @@ func replayItem(value any) any {
 }
 
 func restoreAnthropicInput(input []any) ([]any, error) {
-	restored := []any{}
-	for _, v := range input {
+	return restoreAnthropicInputAgainst(input, input)
+}
+
+// restoreAnthropicInputAgainst validates each Anthropic replay envelope against
+// the pre-normalization visible items in original, while folding the
+// corresponding spans in input (whose tool items may already be rewritten).
+func restoreAnthropicInputAgainst(input, original []any) ([]any, error) {
+	if len(input) != len(original) {
+		return nil, errors.New("Anthropic replay input length mismatch")
+	}
+	restored := make([]any, 0, len(input))
+	matched := make([]any, 0, len(original))
+	for i, v := range input {
 		item := obj(v)
 		if text(item["type"]) == "anthropic_replay" {
 			return nil, errors.New("internal replay items cannot appear in Responses input")
 		}
 		if text(item["type"]) != "reasoning" {
 			restored = append(restored, v)
+			matched = append(matched, original[i])
 			continue
 		}
 		encoded := text(item["encrypted_content"])
@@ -122,9 +134,9 @@ func restoreAnthropicInput(input []any) ([]any, error) {
 		if start < 0 {
 			return nil, errors.New("Anthropic replay is missing its visible output")
 		}
-		for i, expected := range visible {
+		for j, expected := range visible {
 			key := replayItem(expected)
-			if key == nil || !reflect.DeepEqual(key, replayItem(restored[start+i])) {
+			if key == nil || !reflect.DeepEqual(key, replayItem(matched[start+j])) {
 				return nil, errors.New("Anthropic replay does not match its visible output")
 			}
 		}
@@ -135,17 +147,32 @@ func restoreAnthropicInput(input []any) ([]any, error) {
 				return nil, errors.New("unsupported block in Anthropic replay state")
 			}
 		}
-		restored = append(restored[:start], object{"type": "anthropic_replay", "content": state["content"]})
+		replay := object{"type": "anthropic_replay", "content": state["content"]}
+		restored = append(restored[:start], replay)
+		matched = append(matched[:start], replay)
 	}
 	return restored, nil
 }
 
 func responsesToMessages(body []byte, model provider.Model) ([]byte, bool, *responsesBridge, error) {
 	fail := func(err error) ([]byte, bool, *responsesBridge, error) { return nil, false, nil, err }
-	src, stream, cache, bridge, err := prepareResponsesRequest(body, "Messages bridge", toolSearchOptions{replay: true})
+	src, stream, cache, err := prepareResponsesRequest(body, "Messages bridge")
 	if err != nil {
 		return fail(err)
 	}
+	originalInput := array(src["input"])
+	toolsCtx, err := normalizeResponsesTools(src, responsesToolOptions{})
+	if err != nil {
+		return fail(err)
+	}
+	if originalInput != nil {
+		restored, err := restoreAnthropicInputAgainst(array(src["input"]), originalInput)
+		if err != nil {
+			return fail(err)
+		}
+		src["input"] = restored
+	}
+	bridge := &responsesBridge{custom: map[string]bool{}, tools: toolsCtx}
 	dst := object{"model": model.ID, "stream": stream}
 	budget := number(src["max_output_tokens"])
 	if src["max_output_tokens"] != nil && budget <= 0 {

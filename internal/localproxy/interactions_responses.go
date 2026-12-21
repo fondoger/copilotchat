@@ -12,13 +12,18 @@ import (
 
 func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, bool, *responsesBridge, error) {
 	fail := func(err error) ([]byte, bool, *responsesBridge, error) { return nil, false, nil, err }
-	src, stream, _, bridge, err := prepareResponsesRequest(body, "Interactions bridge", toolSearchOptions{trampoline: true, model: model})
+	src, stream, _, err := prepareResponsesRequest(body, "Interactions bridge")
 	if err != nil {
 		return fail(err)
 	}
-	if bridge.tools != nil {
-		bridge.trampoline = bridge.tools.trampoline
-		for name := range bridge.tools.deferredCustom {
+	toolsCtx, err := normalizeResponsesTools(src, responsesToolOptions{trampoline: true, model: model})
+	if err != nil {
+		return fail(err)
+	}
+	bridge := &responsesBridge{custom: map[string]bool{}, tools: toolsCtx}
+	if toolsCtx != nil {
+		bridge.trampoline = toolsCtx.trampoline
+		for name := range toolsCtx.deferredCustom {
 			bridge.custom[name] = true
 		}
 	}
