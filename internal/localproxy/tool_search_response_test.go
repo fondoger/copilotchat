@@ -285,3 +285,96 @@ func TestToolSearchNativeStopsOnDownstreamFailure(t *testing.T) {
 		t.Fatal("writer kept reading upstream after downstream failure")
 	}
 }
+
+func TestLoweredCustomToolNativeJSONAndSSE(t *testing.T) {
+	c := newToolSearchContext()
+	c.lowerCustom = true
+	if _, err := c.register(toolIdentity{name: "apply_patch", kind: "custom"}); err != nil {
+		t.Fatal(err)
+	}
+	patch := "*** Begin Patch\n*** Add File: hi.txt\n+hello\n*** End Patch"
+	argsJSON, _ := json.Marshal(object{"input": patch})
+
+	// Non-streaming JSON response.
+	reply := object{
+		"id": "resp_1", "object": "response", "status": "completed",
+		"output": []any{
+			object{"id": "fc_patch", "type": "function_call", "call_id": "call_p1", "name": "apply_patch", "arguments": string(argsJSON), "status": "completed"},
+			object{"id": "fc_shell", "type": "function_call", "call_id": "call_s1", "name": "shell", "arguments": `{"cmd":"ls"}`, "status": "completed"},
+		},
+	}
+	data, _ := json.Marshal(reply)
+	w := httptest.NewRecorder()
+	writeToolSearchResponse(w, toolSearchNativeReply(string(data), "application/json"), c)
+	if w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	body, err := decodeObject(w.Body.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := array(body["output"])
+	if got := obj(output[0]); got["type"] != "custom_tool_call" || got["id"] != "ctc_patch" || got["call_id"] != "call_p1" || got["name"] != "apply_patch" || got["input"] != patch || got["arguments"] != nil {
+		t.Fatal(got)
+	}
+	if got := obj(output[1]); got["type"] != "function_call" || got["name"] != "shell" {
+		t.Fatal(got)
+	}
+
+	// SSE streaming: with and without response.function_call_arguments.done.
+	for _, includeArgsDone := range []bool{true, false} {
+		t.Run(fmt.Sprintf("includeArgsDone=%v", includeArgsDone), func(t *testing.T) {
+			added := object{"type": "response.output_item.added", "output_index": 0, "item": object{"type": "function_call", "id": "fc_patch", "call_id": "call_p1", "name": "apply_patch", "arguments": "", "status": "in_progress"}}
+			doneItem := object{"type": "function_call", "id": "fc_patch", "call_id": "call_p1", "name": "apply_patch", "arguments": string(argsJSON), "status": "completed"}
+			streamEvents := []object{
+				added,
+				{"type": "response.function_call_arguments.delta", "item_id": "fc_patch", "output_index": 0, "delta": `{"input":"*** Begin`},
+			}
+			if includeArgsDone {
+				streamEvents = append(streamEvents, object{"type": "response.function_call_arguments.done", "item_id": "fc_patch", "output_index": 0, "arguments": string(argsJSON)})
+			}
+			streamEvents = append(streamEvents,
+				object{"type": "response.output_item.done", "output_index": 0, "item": doneItem},
+				object{"type": "response.completed", "response": object{"id": "resp_1", "output": []any{doneItem}}},
+			)
+			w := httptest.NewRecorder()
+			writeToolSearchResponse(w, toolSearchNativeReply(reverseSSE(streamEvents...), "text/event-stream"), c)
+			events := toolSearchNativeEvents(t, w.Body.String())
+			if len(events) != 5 {
+				t.Fatalf("expected 5 events, got %d: %v", len(events), events)
+			}
+			if item := obj(events[0]["item"]); item["type"] != "custom_tool_call" || item["id"] != "ctc_patch" || item["input"] != "" {
+				t.Fatal(item)
+			}
+			if events[1]["type"] != "response.custom_tool_call_input.delta" || events[1]["item_id"] != "ctc_patch" || events[1]["delta"] != patch {
+				t.Fatal(events[1])
+			}
+			if events[2]["type"] != "response.custom_tool_call_input.done" || events[2]["item_id"] != "ctc_patch" || events[2]["input"] != patch {
+				t.Fatal(events[2])
+			}
+			if item := obj(events[3]["item"]); item["type"] != "custom_tool_call" || item["id"] != "ctc_patch" || item["input"] != patch {
+				t.Fatal(item)
+			}
+			if item := obj(array(obj(events[4]["response"])["output"])[0]); item["type"] != "custom_tool_call" || item["input"] != patch {
+				t.Fatal(item)
+			}
+		})
+	}
+
+	// Malformed custom arguments report 502 / SSE error.
+	for _, bad := range []string{`not json`, `{}`, `{"input":"ok","extra":1}`} {
+		item := object{"id": "fc_bad", "type": "function_call", "call_id": "c1", "name": "apply_patch", "arguments": bad, "status": "completed"}
+		payload, _ := json.Marshal(object{"output": []any{item}})
+		w := httptest.NewRecorder()
+		writeToolSearchResponse(w, toolSearchNativeReply(string(payload), "application/json"), c)
+		if w.Code != http.StatusBadGateway {
+			t.Fatal(bad, w.Code, w.Body.String())
+		}
+		w = httptest.NewRecorder()
+		writeToolSearchResponse(w, toolSearchNativeReply(reverseSSE(object{"type": "response.output_item.done", "output_index": 0, "item": item}), "text/event-stream"), c)
+		events := toolSearchNativeEvents(t, w.Body.String())
+		if len(events) != 1 || events[0]["type"] != "error" {
+			t.Fatal(bad, events)
+		}
+	}
+}
