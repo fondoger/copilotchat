@@ -25,7 +25,7 @@ func writeToolSearchResponse(w http.ResponseWriter, response *http.Response, c *
 	if isEventStream(response) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(response.StatusCode)
-		s := toolSearchResponseStream{w: w, context: c, ids: map[string]*loweredStreamItem{}, indexes: map[string]*loweredStreamItem{}}
+		s := toolSearchResponseStream{w: w, context: c, ids: map[string]string{}, indexes: map[string]string{}}
 		if err := s.write(response.Body); err != nil && !s.writeFailed {
 			// The headers may already have been sent. Report invalid arguments or
 			// malformed upstream frames as a diagnostic SSE event, not HTTP JSON.
@@ -80,130 +80,54 @@ func restoreToolSearchResponse(value any, c *toolSearchContext) error {
 	return nil
 }
 
-type loweredStreamItem struct {
-	kind     string
-	id       string
-	callID   string
-	doneSent bool
-}
-
 type toolSearchResponseStream struct {
 	w           http.ResponseWriter
 	context     *toolSearchContext
-	ids         map[string]*loweredStreamItem
-	indexes     map[string]*loweredStreamItem
+	ids         map[string]string
+	indexes     map[string]string
 	writeFailed bool
 }
 
-func (s *toolSearchResponseStream) lookup(itemID string, outputIndex any, hasIndex bool) *loweredStreamItem {
-	if itemID != "" {
-		if entry := s.ids[itemID]; entry != nil {
-			return entry
-		}
-	}
-	if hasIndex {
-		return s.indexes[fmt.Sprint(outputIndex)]
-	}
-	return nil
-}
-
-func customInputEvents(itemID, callID string, outputIndex any, hasIndex bool, rawInput string) []object {
-	makeEvent := func(kind string) object {
-		ev := object{"type": kind}
-		if itemID != "" {
-			ev["item_id"] = itemID
-		}
-		if hasIndex {
-			ev["output_index"] = outputIndex
-		}
-		if callID != "" {
-			ev["call_id"] = callID
-		}
-		return ev
-	}
-	events := make([]object, 0, 2)
-	if rawInput != "" {
-		delta := makeEvent("response.custom_tool_call_input.delta")
-		delta["delta"] = rawInput
-		events = append(events, delta)
-	}
-	done := makeEvent("response.custom_tool_call_input.done")
-	done["input"] = rawInput
-	events = append(events, done)
-	return events
-}
-
-func (s *toolSearchResponseStream) restoreEvent(event object) ([]object, bool, error) {
+func (s *toolSearchResponseStream) restoreEvent(event object) (bool, error) {
 	kind := text(event["type"])
-	outputIndex, hasIndex := event["output_index"]
-	var extra []object
 	if kind == "response.output_item.added" || kind == "response.output_item.done" {
 		item := obj(event["item"])
 		if item != nil && s.context != nil {
-			originalKind := text(item["type"])
 			originalID := text(item["id"])
 			if err := s.context.restoreOutputItem(item); err != nil {
-				return nil, false, err
+				return false, err
 			}
-			restoredKind := text(item["type"])
-			if originalKind == "function_call" && (restoredKind == "tool_search_call" || restoredKind == "custom_tool_call") {
-				entry := s.lookup(originalID, outputIndex, hasIndex)
-				if entry == nil {
-					entry = &loweredStreamItem{kind: restoredKind}
-				}
-				entry.kind = restoredKind
-				if id := text(item["id"]); id != "" {
-					entry.id = id
-				}
-				if callID := text(item["call_id"]); callID != "" {
-					entry.callID = callID
-				}
+			if text(item["type"]) == "tool_search_call" {
+				id := text(item["id"])
 				if originalID != "" {
-					s.ids[originalID] = entry
+					s.ids[originalID] = id
 				}
-				if hasIndex {
-					s.indexes[fmt.Sprint(outputIndex)] = entry
-				}
-				if kind == "response.output_item.done" && restoredKind == "custom_tool_call" && !entry.doneSent {
-					entry.doneSent = true
-					extra = customInputEvents(entry.id, entry.callID, outputIndex, hasIndex, text(item["input"]))
+				if index, ok := event["output_index"]; ok {
+					s.indexes[fmt.Sprint(index)] = id
 				}
 			}
 		}
 	}
-	if entry := s.lookup(text(event["item_id"]), outputIndex, hasIndex); entry != nil {
-		if kind == "response.function_call_arguments.delta" {
-			return nil, true, nil
+	id := s.ids[text(event["item_id"])]
+	if id == "" {
+		if index, ok := event["output_index"]; ok {
+			id = s.indexes[fmt.Sprint(index)]
 		}
-		if kind == "response.function_call_arguments.done" {
-			if entry.kind == "tool_search_call" {
-				return nil, true, nil
-			}
-			args, ok := event["arguments"].(string)
-			if !ok {
-				return nil, false, errors.New("custom tool function arguments must be JSON text")
-			}
-			rawInput, err := decodeCustomToolInput(args)
-			if err != nil {
-				return nil, false, err
-			}
-			entry.doneSent = true
-			callID := entry.callID
-			if callID == "" {
-				callID = text(event["call_id"])
-			}
-			return customInputEvents(entry.id, callID, outputIndex, hasIndex, rawInput), true, nil
+	}
+	if id != "" {
+		// Search arguments are objects, not the string deltas used by function
+		// calls. Codex consumes the complete object in output_item.done.
+		if kind == "response.function_call_arguments.delta" || kind == "response.function_call_arguments.done" {
+			return true, nil
 		}
-		if entry.id != "" {
-			if _, ok := event["item_id"]; ok {
-				event["item_id"] = entry.id
-			}
+		if _, ok := event["item_id"]; ok {
+			event["item_id"] = id
 		}
 	}
 	if err := restoreToolSearchResponse(event["response"], s.context); err != nil {
-		return nil, false, err
+		return false, err
 	}
-	return extra, false, nil
+	return false, nil
 }
 
 func (s *toolSearchResponseStream) write(r io.Reader) error {
@@ -212,7 +136,6 @@ func (s *toolSearchResponseStream) write(r io.Reader) error {
 		frame, readErr := readToolSearchFrame(reader)
 		if len(frame) != 0 {
 			var replacement []byte
-			var extra []object
 			suppressed := false
 			// The shared parser owns data-line joining, JSON decoding, [DONE],
 			// and final-frame handling. Keep raw framing for untouched events.
@@ -221,7 +144,7 @@ func (s *toolSearchResponseStream) write(r io.Reader) error {
 				if err != nil {
 					return err
 				}
-				extra, suppressed, err = s.restoreEvent(event)
+				suppressed, err = s.restoreEvent(event)
 				if err != nil || suppressed {
 					return err
 				}
@@ -232,12 +155,6 @@ func (s *toolSearchResponseStream) write(r io.Reader) error {
 				return err
 			}); err != nil {
 				return err
-			}
-			for _, ev := range extra {
-				if err := writeSSEEvent(s.w, text(ev["type"]), ev); err != nil {
-					s.writeFailed = true
-					return err
-				}
 			}
 			if !suppressed {
 				if replacement != nil {

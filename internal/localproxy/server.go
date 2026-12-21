@@ -629,8 +629,7 @@ func (s *Server) executeSingleResponsesRound(w http.ResponseWriter, call apiCall
 			writeResponsesError(w, 400, decodeErr.Error())
 			return
 		}
-		native := usesNativeToolSearch(call.model.Model.ID)
-		toolSearch, err = normalizeResponsesTools(fields, toolSearchOptions{native: native, lowerCustom: !native})
+		toolSearch, err = normalizeResponsesTools(fields, toolSearchOptions{native: usesNativeToolSearch(call.model.Model.ID)})
 		if err != nil {
 			writeResponsesError(w, 400, err.Error())
 			return

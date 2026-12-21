@@ -32,14 +32,6 @@ func TestCodexCatalogSearchCapability(t *testing.T) {
 			if row["supports_parallel_tool_calls"] != test.model.Tools {
 				t.Fatal("ordinary tool capability changed", row)
 			}
-			gotPatch, hasPatch := row["apply_patch_tool_type"]
-			if test.model.Tools {
-				if !hasPatch || gotPatch != "freeform" {
-					t.Fatal("missing freeform apply_patch capability", row)
-				}
-			} else if hasPatch {
-				t.Fatal("tool-less model must not advertise apply_patch", row)
-			}
 		})
 	}
 	models := []Model{
