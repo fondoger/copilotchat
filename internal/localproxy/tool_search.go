@@ -17,10 +17,11 @@ func usesNativeToolSearch(modelID string) bool {
 }
 
 type toolSearchOptions struct {
-	replay     bool
-	native     bool
-	trampoline bool
-	model      provider.Model
+	replay      bool
+	native      bool
+	lowerCustom bool
+	trampoline  bool
+	model       provider.Model
 }
 
 type toolIdentity struct {
@@ -30,6 +31,7 @@ type toolIdentity struct {
 type toolSearchContext struct {
 	aliases        map[string]toolIdentity
 	names          map[toolIdentity]string
+	lowerCustom    bool
 	trampoline     *deferredToolTrampoline
 	deferredCustom map[string]bool
 }
@@ -55,6 +57,18 @@ func (c *toolSearchContext) register(id toolIdentity) (string, error) {
 	}
 	c.names[id], c.aliases[alias] = alias, id
 	return alias, nil
+}
+
+func decodeCustomToolInput(raw string) (string, error) {
+	parsed, err := decodeObject([]byte(raw))
+	if err != nil {
+		return "", fmt.Errorf("invalid custom tool arguments: %w", err)
+	}
+	value, ok := parsed["input"].(string)
+	if !ok || len(parsed) != 1 {
+		return "", errors.New("custom tool arguments must contain only a string input")
+	}
+	return value, nil
 }
 
 func (c *toolSearchContext) restoreOutputItem(item object) error {
@@ -92,6 +106,37 @@ func (c *toolSearchContext) restoreOutputItem(item object) error {
 		delete(item, "namespace")
 		return nil
 	}
+	if id.kind == "custom" && c.lowerCustom && kind == "function_call" {
+		args, ok := item["arguments"].(string)
+		if !ok {
+			if item["arguments"] == nil && item["status"] == "in_progress" {
+				args = ""
+			} else {
+				return errors.New("custom tool function arguments must be JSON text")
+			}
+		}
+		rawInput := ""
+		if args != "" || item["status"] != "in_progress" {
+			var err error
+			rawInput, err = decodeCustomToolInput(args)
+			if err != nil {
+				return err
+			}
+		}
+		item["type"] = "custom_tool_call"
+		item["name"] = id.name
+		if id.namespace != "" {
+			item["namespace"] = id.namespace
+		} else {
+			delete(item, "namespace")
+		}
+		item["input"] = rawInput
+		delete(item, "arguments")
+		if s := text(item["id"]); s != "" {
+			item["id"] = "ctc_" + strings.TrimPrefix(s, "fc_")
+		}
+		return nil
+	}
 	item["name"] = id.name
 	if id.namespace != "" {
 		item["namespace"] = id.namespace
@@ -119,7 +164,7 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 		return nil, nil // Native Responses owns client/server discovery and namespace replay.
 	}
 	original := array(src["input"])
-	relevant, searchDeclared, hasDeferred := false, false, false
+	searchRelevant, customRelevant, searchDeclared, hasDeferred := false, false, false, false
 	for _, v := range array(src["tools"]) {
 		t := obj(v)
 		if t["type"] == "tool_search" {
@@ -136,19 +181,40 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 			}
 		}
 		if t["type"] == "tool_search" || t["type"] == "namespace" || t["defer_loading"] == true {
-			relevant = true
+			searchRelevant = true
+		}
+		if options.lowerCustom && t["type"] == "custom" {
+			customRelevant = true
 		}
 	}
 	for _, v := range original {
 		t := obj(v)
 		if t["type"] == "tool_search_call" || t["type"] == "tool_search_output" || t["namespace"] != nil {
-			relevant = true
+			searchRelevant = true
+		}
+		if options.lowerCustom && (t["type"] == "custom_tool_call" || t["type"] == "custom_tool_call_output") {
+			customRelevant = true
 		}
 	}
+	if options.lowerCustom {
+		if choice := obj(src["tool_choice"]); choice != nil {
+			if choice["type"] == "custom" {
+				customRelevant = true
+			} else if choice["type"] == "allowed_tools" {
+				for _, v := range array(choice["tools"]) {
+					if obj(v)["type"] == "custom" {
+						customRelevant = true
+					}
+				}
+			}
+		}
+	}
+	relevant := searchRelevant || customRelevant
 	useTrampoline := options.trampoline && (searchDeclared || hasDeferred)
 	var c *toolSearchContext
 	if relevant {
 		c = newToolSearchContext()
+		c.lowerCustom = options.lowerCustom
 	}
 	input := original
 	if options.replay && input != nil {
@@ -162,11 +228,13 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 	if c == nil {
 		return nil, nil
 	}
-	if src["previous_response_id"] != nil || src["conversation"] != nil {
-		return nil, errors.New("tool search bridging requires full input history, not previous_response_id or conversation")
-	}
-	if src["background"] == true {
-		return nil, errors.New("background tool search bridging is not supported")
+	if searchRelevant {
+		if src["previous_response_id"] != nil || src["conversation"] != nil {
+			return nil, errors.New("tool search bridging requires full input history, not previous_response_id or conversation")
+		}
+		if src["background"] == true {
+			return nil, errors.New("background tool search bridging is not supported")
+		}
 	}
 
 	loaded := map[toolIdentity]bool{}
@@ -232,7 +300,7 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 			if tool == nil {
 				return nil, errors.New("tool definition must be an object")
 			}
-			if tool["cache_control"] != nil || tool["prompt_cache_breakpoint"] != nil {
+			if searchRelevant && (tool["cache_control"] != nil || tool["prompt_cache_breakpoint"] != nil) {
 				return nil, errors.New("cache boundaries on discovery tool definitions are not supported")
 			}
 			namespace := ""
@@ -249,7 +317,7 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 				if t == nil {
 					return nil, errors.New("tool definition must be an object")
 				}
-				if t["cache_control"] != nil || t["prompt_cache_breakpoint"] != nil {
+				if searchRelevant && (t["cache_control"] != nil || t["prompt_cache_breakpoint"] != nil) {
 					return nil, errors.New("cache boundaries on discovery tool definitions are not supported")
 				}
 				if value, exists := t["defer_loading"]; exists {
@@ -337,7 +405,19 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 			if t["defer_loading"] == true && !loaded[d.id] {
 				return nil
 			}
-			t["name"] = alias
+			if d.id.kind == "custom" && options.lowerCustom {
+				schema, desc, err := customToolSchemaAndDescription(d.tool)
+				if err != nil {
+					return err
+				}
+				t["type"] = "function"
+				t["name"] = alias
+				t["description"] = desc
+				t["parameters"] = schema
+				delete(t, "format")
+			} else {
+				t["name"] = alias
+			}
 		}
 		delete(t, "defer_loading")
 		alias := text(t["name"])
@@ -473,10 +553,33 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 					"name":      trampoline.name,
 					"arguments": wrapped,
 				}
+			} else if kind == "custom" && options.lowerCustom {
+				rawInput, ok := item["input"].(string)
+				if !ok {
+					return nil, errors.New("custom tool input must be text")
+				}
+				encoded, err := json.Marshal(object{"input": rawInput})
+				if err != nil {
+					return nil, err
+				}
+				mapped = cloneToolObject(item)
+				mapped["type"] = "function_call"
+				mapped["name"] = alias
+				mapped["arguments"] = string(encoded)
+				delete(mapped, "input")
+				delete(mapped, "namespace")
+				delete(mapped, "id")
 			} else {
 				mapped = cloneToolObject(item)
 				mapped["name"] = alias
 				delete(mapped, "namespace")
+			}
+		case "custom_tool_call_output":
+			if options.lowerCustom {
+				mapped = cloneToolObject(item)
+				mapped["type"] = "function_call_output"
+				delete(mapped, "id")
+				delete(mapped, "name")
 			}
 		}
 		converted = append(converted, mapped)
@@ -507,7 +610,7 @@ func normalizeResponsesTools(src object, options toolSearchOptions) (*toolSearch
 			return choice, nil
 		}
 		choice["name"] = alias
-		if kind == "tool_search" {
+		if kind == "tool_search" || (options.lowerCustom && kind == "custom") {
 			choice["type"] = "function"
 		}
 		delete(choice, "namespace")

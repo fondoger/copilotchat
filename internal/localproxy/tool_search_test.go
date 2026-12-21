@@ -308,3 +308,74 @@ func TestCodexDiscoveryMessagesSSE(t *testing.T) {
 		})
 	}
 }
+
+func TestLowerCustomToolsRequestAndChoice(t *testing.T) {
+	applyPatchTool := object{
+		"type":        "custom",
+		"name":        "apply_patch",
+		"description": "The `apply_patch` tool can be used to edit files.",
+		"format":      object{"type": "grammar", "syntax": "lark", "definition": "start: /.+/"},
+	}
+	for _, allowed := range []bool{false, true} {
+		choice := object{"type": "custom", "name": "apply_patch"}
+		if allowed {
+			choice = object{"type": "allowed_tools", "mode": "required", "tools": []any{choice}}
+		}
+		src := object{
+			"input": []any{
+				object{"role": "user", "content": "Edit a file"},
+				object{"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_1", "name": "apply_patch", "input": "*** Begin Patch\n*** End Patch"},
+				object{"type": "custom_tool_call_output", "id": "ctco_1", "call_id": "call_1", "name": "apply_patch", "output": "ok"},
+			},
+			"tools":       []any{applyPatchTool, object{"type": "function", "name": "shell", "parameters": object{"type": "object"}}},
+			"tool_choice": choice,
+		}
+		c, err := normalizeResponsesTools(src, toolSearchOptions{lowerCustom: true})
+		if err != nil || c == nil || !c.lowerCustom {
+			t.Fatal(c, err)
+		}
+		tools := array(src["tools"])
+		lowered := obj(tools[0])
+		if lowered["type"] != "function" || lowered["name"] != "apply_patch" || lowered["format"] != nil {
+			t.Fatal(lowered)
+		}
+		if !strings.Contains(text(lowered["description"]), "Input format (lark):\nstart: /.+/") {
+			t.Fatal(lowered["description"])
+		}
+		if obj(obj(lowered["parameters"])["properties"])["input"] == nil {
+			t.Fatal(lowered["parameters"])
+		}
+		input := array(src["input"])
+		call := obj(input[1])
+		if call["type"] != "function_call" || call["name"] != "apply_patch" || call["id"] != nil || call["input"] != nil {
+			t.Fatal(call)
+		}
+		if raw, err := decodeCustomToolInput(text(call["arguments"])); err != nil || raw != "*** Begin Patch\n*** End Patch" {
+			t.Fatal(raw, err, call)
+		}
+		out := obj(input[2])
+		if out["type"] != "function_call_output" || out["call_id"] != "call_1" || out["id"] != nil || out["name"] != nil || out["output"] != "ok" {
+			t.Fatal(out)
+		}
+		mappedChoice := obj(src["tool_choice"])
+		if allowed {
+			mappedChoice = obj(array(mappedChoice["tools"])[0])
+		}
+		if mappedChoice["type"] != "function" || mappedChoice["name"] != "apply_patch" {
+			t.Fatal(src["tool_choice"])
+		}
+	}
+
+	// Reject unsupported custom tool format and non-string custom history input.
+	if _, err := normalizeResponsesTools(object{
+		"input": "hi",
+		"tools": []any{object{"type": "custom", "name": "apply_patch", "format": object{"type": "grammar", "syntax": "ebnf", "definition": "x"}}},
+	}, toolSearchOptions{lowerCustom: true}); err == nil {
+		t.Fatal("accepted unsupported custom tool grammar syntax")
+	}
+	if _, err := normalizeResponsesTools(object{
+		"input": []any{object{"type": "custom_tool_call", "call_id": "c1", "name": "apply_patch", "input": 123}},
+	}, toolSearchOptions{lowerCustom: true}); err == nil {
+		t.Fatal("accepted non-string custom_tool_call input")
+	}
+}
