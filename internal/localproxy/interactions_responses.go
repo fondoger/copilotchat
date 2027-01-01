@@ -131,6 +131,7 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 	currentTurnCalls := map[string]bool{}
 	seenCalls := map[string]bool{}
 	callNames := map[string]string{}
+	var deferredReminders []any
 
 	endAssistantTurn := func() {
 		for id := range currentTurnCalls {
@@ -181,7 +182,7 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 				if err != nil {
 					return fail(err)
 				}
-				if txt != "" {
+				if strings.TrimSpace(txt) != "" {
 					// Lift leading privileged instructions into system_instruction;
 					// keep mid-conversation entries in place inside input[] so prefix caching stays stable.
 					if len(steps) == 0 {
@@ -191,7 +192,12 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 							dst["system_instruction"] = txt
 						}
 					} else {
-						steps = append(steps, object{"type": "user_input", "content": []any{object{"type": "text", "text": txt}}})
+						part := object{"type": "text", "text": wrapSystemReminder(txt)}
+						if len(pending) > 0 {
+							deferredReminders = append(deferredReminders, part)
+						} else {
+							steps = append(steps, object{"type": "user_input", "content": []any{part}})
+						}
 					}
 				}
 			case "user":
@@ -307,6 +313,10 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 				step["name"] = name
 			}
 			steps = append(steps, step)
+			if len(pending) == 0 && len(deferredReminders) > 0 {
+				steps = append(steps, object{"type": "user_input", "content": deferredReminders})
+				deferredReminders = nil
+			}
 
 		case "web_search_call":
 			continue

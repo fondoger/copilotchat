@@ -347,6 +347,7 @@ func responsesToMessages(body []byte, model provider.Model) ([]byte, bool, *resp
 	}
 	pending := map[string]bool{}
 	seenCalls := map[string]bool{}
+	var deferredReminders []any
 	register := func(block object) error {
 		id := text(block["id"])
 		if id == "" || seenCalls[id] {
@@ -375,28 +376,36 @@ func responsesToMessages(body []byte, model provider.Model) ([]byte, bool, *resp
 		case "", "message":
 			role := text(item["role"])
 			if role == "system" || role == "developer" {
-				if len(messages) > 0 {
-					return fail(errors.New("turn-local system/developer messages cannot be represented faithfully by Messages; use instructions"))
-				}
-				blocks, err := anthropicContent(item["content"], "assistant", cache)
+				blocks, err := anthropicContent(item["content"], role, cache)
 				if err != nil {
 					return fail(err)
 				}
-				if hasCacheMarker(blocks, "cache_control") || array(dst["system"]) != nil {
-					previous := array(dst["system"])
-					if s, ok := dst["system"].(string); ok && s != "" {
-						previous = []any{object{"type": "text", "text": s}}
+				if len(messages) == 0 {
+					if hasCacheMarker(blocks, "cache_control") || array(dst["system"]) != nil {
+						previous := array(dst["system"])
+						if s, ok := dst["system"].(string); ok && s != "" {
+							previous = []any{object{"type": "text", "text": s}}
+						}
+						dst["system"] = append(previous, blocks...)
+					} else {
+						instruction, err := systemText(blocks)
+						if err != nil {
+							return fail(err)
+						}
+						if previous := text(dst["system"]); previous != "" {
+							instruction = previous + "\n\n" + instruction
+						}
+						dst["system"] = instruction
 					}
-					dst["system"] = append(previous, blocks...)
+					continue
+				}
+				// Keep mid-conversation system/developer instructions in place as
+				// <system-reminder> user blocks so the cached prefix stays intact.
+				reminders := wrapSystemReminderBlocks(blocks)
+				if len(pending) > 0 {
+					deferredReminders = append(deferredReminders, reminders...)
 				} else {
-					instruction, err := systemText(blocks)
-					if err != nil {
-						return fail(err)
-					}
-					if previous := text(dst["system"]); previous != "" {
-						instruction = previous + "\n\n" + instruction
-					}
-					dst["system"] = instruction
+					appendBlocks("user", reminders)
 				}
 				continue
 			}
@@ -410,7 +419,11 @@ func responsesToMessages(body []byte, model provider.Model) ([]byte, bool, *resp
 			if err != nil {
 				return fail(err)
 			}
-			messages = append(messages, object{"role": role, "content": content})
+			if role == "user" {
+				appendBlocks("user", content)
+			} else {
+				messages = append(messages, object{"role": role, "content": content})
+			}
 		case "function_call", "custom_tool_call":
 			var block object
 			if kind == "function_call" {
@@ -453,6 +466,10 @@ func responsesToMessages(body []byte, model provider.Model) ([]byte, bool, *resp
 				}
 			}
 			appendBlocks("user", []any{block})
+			if len(pending) == 0 && len(deferredReminders) > 0 {
+				appendBlocks("user", deferredReminders)
+				deferredReminders = nil
+			}
 		case "web_search_call":
 			return fail(errors.New("web search history requires its Anthropic replay envelope"))
 		default:

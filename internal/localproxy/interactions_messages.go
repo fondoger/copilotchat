@@ -99,7 +99,7 @@ func messagesToInteractionsRequest(body []byte, model provider.Model) ([]byte, b
 				} else {
 					steps = append(steps, object{
 						"type":    "user_input",
-						"content": []any{object{"type": "text", "text": joined}},
+						"content": []any{object{"type": "text", "text": wrapSystemReminder(joined)}},
 					})
 				}
 			}

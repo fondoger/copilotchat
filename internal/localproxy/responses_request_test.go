@@ -92,7 +92,7 @@ func TestResponsesRequestRejectsUnrepresentableSemantics(t *testing.T) {
 		`{"input":"hi","previous_response_id":"resp_old"}`,
 		`{"input":"hi","background":true}`,
 		`{"input":[{"type":"function_call_output","call_id":"unknown","output":"x"}]}`,
-		`{"input":[{"role":"user","content":"hi"},{"role":"developer","content":"turn instructions"}]}`,
+		`{"input":[{"role":"user","content":"hi"},{"role":"developer","content":[{"type":"input_image","image_url":"data:image/png;base64,aGk="}]}]}`,
 		`{"input":"hi","tools":[{"type":"web_search","external_web_access":false}]}`,
 		`{"input":"hi","tools":[{"type":"web_search","search_context_size":"high"}]}`,
 		`{"input":"hi","tools":[{"type":"web_search"},{"type":"function","name":"web_search","parameters":{}}]}`,
@@ -111,6 +111,64 @@ func TestResponsesRequestRejectsUnrepresentableSemantics(t *testing.T) {
 		if err != nil || obj(parsed(t, string(data))["thinking"]) == nil {
 			t.Fatal(err, string(data))
 		}
+	}
+}
+
+func TestResponsesMidConversationSystemMessagesToMessages(t *testing.T) {
+	model := provider.Model{ID: "claude"}
+
+	// Mid-conversation developer/system messages stay in place wrapped in
+	// <system-reminder>, preserve top-level system prefix, merge with adjacent
+	// user turns, preserve cache breakpoints, and defer past pending tool calls.
+	request := `{
+		"instructions": "Base instructions.",
+		"prompt_cache_options": {"mode": "explicit"},
+		"input": [
+			{"role": "developer", "content": "Leading policy."},
+			{"role": "user", "content": "First question"},
+			{"role": "developer", "content": [{"type": "input_text", "text": "Permissions updated.", "prompt_cache_breakpoint": {"mode": "explicit"}}]},
+			{"role": "assistant", "content": "Checking."},
+			{"role": "system", "content": "<system-reminder>\nAlready wrapped.\n</system-reminder>"},
+			{"role": "user", "content": "Run the tool"},
+			{"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{}"},
+			{"role": "developer", "content": "Sandbox narrowed mid-tool."},
+			{"type": "function_call_output", "call_id": "c1", "output": "ok"}
+		],
+		"tools": [{"type": "function", "name": "read", "parameters": {"type": "object"}}]
+	}`
+	data, _, _, err := responsesToMessages([]byte(request), model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := parsed(t, string(data))
+	if got["system"] != "Base instructions.\n\nLeading policy." {
+		t.Fatalf("system=%v, want leading-only system prompt", got["system"])
+	}
+	messages := array(got["messages"])
+	if len(messages) != 5 {
+		t.Fatalf("expected 5 alternating messages, got %d: %s", len(messages), data)
+	}
+	// Turn 0 (user): original user text + merged mid-convo developer with cache_control.
+	m0 := array(obj(messages[0])["content"])
+	if obj(messages[0])["role"] != "user" || len(m0) != 2 ||
+		text(obj(m0[0])["text"]) != "First question" ||
+		text(obj(m0[1])["text"]) != "<system-reminder>\nPermissions updated.\n</system-reminder>" ||
+		obj(obj(m0[1])["cache_control"])["type"] != "ephemeral" {
+		t.Fatalf("unexpected messages[0]: %v", messages[0])
+	}
+	// Turn 2 (user): already-wrapped system message merged with following user message.
+	m2 := array(obj(messages[2])["content"])
+	if obj(messages[2])["role"] != "user" || len(m2) != 2 ||
+		text(obj(m2[0])["text"]) != "<system-reminder>\nAlready wrapped.\n</system-reminder>" ||
+		text(obj(m2[1])["text"]) != "Run the tool" {
+		t.Fatalf("unexpected messages[2]: %v", messages[2])
+	}
+	// Turn 4 (user): tool_result precedes the deferred mid-tool developer reminder.
+	m4 := array(obj(messages[4])["content"])
+	if obj(messages[4])["role"] != "user" || len(m4) != 2 ||
+		obj(m4[0])["type"] != "tool_result" || obj(m4[0])["tool_use_id"] != "c1" ||
+		text(obj(m4[1])["text"]) != "<system-reminder>\nSandbox narrowed mid-tool.\n</system-reminder>" {
+		t.Fatalf("unexpected messages[4]: %v", messages[4])
 	}
 }
 
