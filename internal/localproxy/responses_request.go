@@ -333,6 +333,36 @@ func responsesToMessages(body []byte, model provider.Model) ([]byte, bool, *resp
 	if err != nil {
 		return fail(err)
 	}
+	messages, err := convertResponsesInputToMessages(input, dst, cache)
+	if err != nil {
+		return fail(err)
+	}
+	// Search calls can wait for client tools and receive their results in a
+	// later response. Reconstruct that state from history, never server storage.
+	bridge.pendingSearches = map[string]bool{}
+	for _, value := range messages {
+		message := obj(value)
+		if message["role"] != "assistant" {
+			continue
+		}
+		for _, block := range array(message["content"]) {
+			if err := updatePendingSearches(bridge.pendingSearches, obj(block)); err != nil {
+				return fail(err)
+			}
+		}
+	}
+	if len(bridge.pendingSearches) > 0 && !search {
+		return fail(errors.New("pending Anthropic searches require the web_search tool"))
+	}
+	dst["messages"] = messages
+	if err := cache.apply(dst); err != nil {
+		return fail(err)
+	}
+	data, err := json.Marshal(dst)
+	return data, stream, bridge, err
+}
+
+func convertResponsesInputToMessages(input []any, dst object, cache *bridgeCache) ([]any, error) {
 	messages := []any{}
 	appendBlocks := func(role string, blocks []any) {
 		if len(blocks) == 0 {
@@ -363,12 +393,12 @@ func responsesToMessages(body []byte, model provider.Model) ([]byte, bool, *resp
 		switch kind {
 		case "anthropic_replay":
 			if len(pending) > 0 {
-				return fail(errors.New("assistant turn precedes pending tool results"))
+				return nil, errors.New("assistant turn precedes pending tool results")
 			}
 			for _, b := range array(item["content"]) {
 				if obj(b)["type"] == "tool_use" {
 					if err := register(obj(b)); err != nil {
-						return fail(err)
+						return nil, err
 					}
 				}
 			}
@@ -378,7 +408,7 @@ func responsesToMessages(body []byte, model provider.Model) ([]byte, bool, *resp
 			if role == "system" || role == "developer" {
 				blocks, err := anthropicContent(item["content"], role, cache)
 				if err != nil {
-					return fail(err)
+					return nil, err
 				}
 				if len(messages) == 0 {
 					if hasCacheMarker(blocks, "cache_control") || array(dst["system"]) != nil {
@@ -390,7 +420,7 @@ func responsesToMessages(body []byte, model provider.Model) ([]byte, bool, *resp
 					} else {
 						instruction, err := systemText(blocks)
 						if err != nil {
-							return fail(err)
+							return nil, err
 						}
 						if previous := text(dst["system"]); previous != "" {
 							instruction = previous + "\n\n" + instruction
@@ -410,47 +440,49 @@ func responsesToMessages(body []byte, model provider.Model) ([]byte, bool, *resp
 				continue
 			}
 			if role != "user" && role != "assistant" {
-				return fail(errors.New("message role must be user or assistant"))
+				return nil, errors.New("message role must be user or assistant")
 			}
 			if role == "user" && len(pending) > 0 {
-				return fail(errors.New("user message precedes pending tool results"))
+				return nil, errors.New("user message precedes pending tool results")
 			}
 			content, err := anthropicContent(item["content"], role, cache)
 			if err != nil {
-				return fail(err)
+				return nil, err
 			}
 			appendBlocks(role, content)
 		case "function_call", "custom_tool_call":
 			var block object
+			var err error
 			if kind == "function_call" {
 				block, err = responseTool(item)
 			} else {
 				if text(item["call_id"]) == "" || text(item["name"]) == "" {
-					return fail(errors.New("custom tool call needs call_id and name"))
+					return nil, errors.New("custom tool call needs call_id and name")
 				}
 				if _, ok := item["input"].(string); !ok {
-					return fail(errors.New("custom tool input must be text"))
+					return nil, errors.New("custom tool input must be text")
 				}
 				block = object{"type": "tool_use", "id": item["call_id"], "name": item["name"], "input": object{"input": item["input"]}}
 			}
 			if err != nil {
-				return fail(err)
+				return nil, err
 			}
 			if err := register(block); err != nil {
-				return fail(err)
+				return nil, err
 			}
 			appendBlocks("assistant", []any{block})
 		case "function_call_output", "custom_tool_call_output":
 			id := text(item["call_id"])
 			if !pending[id] {
-				return fail(errors.New("tool output has no matching call"))
+				return nil, errors.New("tool output has no matching call")
 			}
 			delete(pending, id)
 			result := item["output"]
 			if _, ok := result.(string); !ok {
+				var err error
 				result, err = anthropicContent(result, "user", cache)
 				if err != nil {
-					return fail(err)
+					return nil, err
 				}
 			}
 			block := object{"type": "tool_result", "tool_use_id": id, "content": result}
@@ -467,37 +499,15 @@ func responsesToMessages(body []byte, model provider.Model) ([]byte, bool, *resp
 				deferredReminders = nil
 			}
 		case "web_search_call":
-			return fail(errors.New("web search history requires its Anthropic replay envelope"))
+			return nil, errors.New("web search history requires its Anthropic replay envelope")
 		default:
-			return fail(fmt.Errorf("Responses input item %q is not supported by the Messages bridge", kind))
+			return nil, fmt.Errorf("Responses input item %q is not supported by the Messages bridge", kind)
 		}
 	}
 	if len(messages) == 0 || len(pending) > 0 {
-		return fail(errors.New("input needs a conversation with completed client tool results"))
+		return nil, errors.New("input needs a conversation with completed client tool results")
 	}
-	// Search calls can wait for client tools and receive their results in a
-	// later response. Reconstruct that state from history, never server storage.
-	bridge.pendingSearches = map[string]bool{}
-	for _, value := range messages {
-		message := obj(value)
-		if message["role"] != "assistant" {
-			continue
-		}
-		for _, block := range array(message["content"]) {
-			if err := updatePendingSearches(bridge.pendingSearches, obj(block)); err != nil {
-				return fail(err)
-			}
-		}
-	}
-	if len(bridge.pendingSearches) > 0 && !search {
-		return fail(errors.New("pending Anthropic searches require the web_search tool"))
-	}
-	dst["messages"] = messages
-	if err := cache.apply(dst); err != nil {
-		return fail(err)
-	}
-	data, err := json.Marshal(dst)
-	return data, stream, bridge, err
+	return messages, nil
 }
 
 func anthropicContent(value any, role string, cache *bridgeCache) ([]any, error) {

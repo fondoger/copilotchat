@@ -160,7 +160,7 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 					return fail(errors.New("assistant turn precedes pending tool results"))
 				}
 				inAssistantTurn = true
-				txt, err := responsesAssistantText(item["content"])
+				txt, err := responsesTextContent(item["content"])
 				if err != nil {
 					return fail(err)
 				}
@@ -175,7 +175,7 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 					steps = append(steps, object{"type": "model_output", "content": []any{textPart}})
 				}
 			case "system", "developer":
-				txt, err := responsesAssistantText(item["content"])
+				txt, err := responsesTextContent(item["content"])
 				if err != nil {
 					return fail(err)
 				}
@@ -458,7 +458,7 @@ func extractResponsesTextPart(p object) (string, bool) {
 	}
 }
 
-func responsesAssistantText(value any) (string, error) {
+func responsesTextContent(value any) (string, error) {
 	if s, ok := value.(string); ok {
 		return s, nil
 	}
