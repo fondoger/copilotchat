@@ -82,7 +82,7 @@ func messagesToInteractionsRequest(body []byte, model provider.Model) ([]byte, b
 				if text(block["type"]) != "text" {
 					return fail(fmt.Errorf("messages[%d]: only text blocks are supported for role %q", index, role))
 				}
-				if s := text(block["text"]); s != "" {
+				if s := text(block["text"]); strings.TrimSpace(s) != "" {
 					parts = append(parts, s)
 				}
 			}

@@ -419,11 +419,7 @@ func responsesToMessages(body []byte, model provider.Model) ([]byte, bool, *resp
 			if err != nil {
 				return fail(err)
 			}
-			if role == "user" {
-				appendBlocks("user", content)
-			} else {
-				messages = append(messages, object{"role": role, "content": content})
-			}
+			appendBlocks(role, content)
 		case "function_call", "custom_tool_call":
 			var block object
 			if kind == "function_call" {
