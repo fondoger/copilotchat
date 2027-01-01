@@ -23,6 +23,50 @@ func obj(v any) object  { o, _ := v.(map[string]any); return o }
 func array(v any) []any { a, _ := v.([]any); return a }
 func number(v any) int  { n, _ := v.(json.Number); i, _ := n.Int64(); return int(i) }
 
+// wrapSystemReminder frames downgraded mid-conversation system/developer text
+// in <system-reminder> tags without double-wrapping an existing envelope.
+func wrapSystemReminder(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "<system-reminder>") &&
+		strings.HasSuffix(trimmed, "</system-reminder>") &&
+		strings.Count(trimmed, "</system-reminder>") == 1 {
+		return s
+	}
+	return "<system-reminder>\n" + s + "\n</system-reminder>"
+}
+
+func wrapSystemReminderBlocks(blocks []any) []any {
+	if hasCacheMarker(blocks, "cache_control") {
+		out := make([]any, 0, len(blocks))
+		for _, v := range blocks {
+			block := obj(v)
+			wrapped := wrapSystemReminder(text(block["text"]))
+			if wrapped == "" {
+				continue
+			}
+			copied := object{"type": "text", "text": wrapped}
+			if marker, exists := block["cache_control"]; exists {
+				copied["cache_control"] = marker
+			}
+			out = append(out, copied)
+		}
+		return out
+	}
+	var parts []string
+	for _, v := range blocks {
+		if s := text(obj(v)["text"]); strings.TrimSpace(s) != "" {
+			parts = append(parts, s)
+		}
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	return []any{object{"type": "text", "text": wrapSystemReminder(strings.Join(parts, "\n\n"))}}
+}
+
 func decodeObject(data []byte) (object, error) {
 	var o object
 	d := json.NewDecoder(bytes.NewReader(data))

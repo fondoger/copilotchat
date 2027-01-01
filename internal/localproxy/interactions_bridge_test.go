@@ -828,14 +828,20 @@ func TestInteractionsIncompleteTruncationToleratesTruncatedTrampoline(t *testing
 }
 
 func TestResponsesInteractionsLiftsLeadingDeveloperInstructionOnly(t *testing.T) {
-	model := provider.Model{ID: "gemini-4-neon", Endpoint: "/interactions"}
+	model := provider.Model{ID: "gemini-4-neon", Endpoint: "/interactions", Tools: true}
 	body := []byte(`{
 		"model": "gemini-4-neon",
 		"instructions": "Base instructions.",
+		"tools": [{"type": "function", "name": "read", "parameters": {"type": "object"}}],
 		"input": [
 			{"type": "message", "role": "developer", "content": "Leading developer rule."},
 			{"type": "message", "role": "user", "content": "Hi"},
-			{"type": "message", "role": "developer", "content": "Mid-turn environment note."}
+			{"type": "message", "role": "developer", "content": "Mid-turn environment note."},
+			{"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{}"},
+			{"type": "message", "role": "developer", "content": "<system-reminder>\nMid-tool policy.\n</system-reminder>"},
+			{"type": "function_call", "call_id": "c2", "name": "read", "arguments": "{}"},
+			{"type": "function_call_output", "call_id": "c1", "output": "ok1"},
+			{"type": "function_call_output", "call_id": "c2", "output": "ok2"}
 		]
 	}`)
 	enc, _, _, err := responsesToInteractionsRequest(body, model)
@@ -847,11 +853,38 @@ func TestResponsesInteractionsLiftsLeadingDeveloperInstructionOnly(t *testing.T)
 		t.Fatalf("system_instruction=%q, want leading developer lifted", got)
 	}
 	steps := array(req["input"])
-	if len(steps) != 2 {
-		t.Fatalf("expected 2 input steps (user + mid-turn developer), got %d: %v", len(steps), steps)
+	// user_input, reminder, thought, function_call(c1), function_call(c2), function_result(c1), function_result(c2), deferred reminder.
+	if len(steps) != 8 {
+		t.Fatalf("expected 8 input steps, got %d: %v", len(steps), steps)
 	}
-	if text(obj(array(obj(steps[1])["content"])[0])["text"]) != "Mid-turn environment note." {
-		t.Fatalf("expected mid-turn developer kept in input[], got: %v", steps[1])
+	if text(obj(array(obj(steps[1])["content"])[0])["text"]) != "<system-reminder>\nMid-turn environment note.\n</system-reminder>" {
+		t.Fatalf("expected mid-turn developer wrapped in system-reminder, got: %v", steps[1])
+	}
+	// Deferred mid-tool developer message must neither break parallel function_calls nor appear before all function_results.
+	if obj(steps[2])["type"] != "thought" ||
+		obj(steps[3])["type"] != "function_call" || obj(steps[3])["id"] != "c1" ||
+		obj(steps[4])["type"] != "function_call" || obj(steps[4])["id"] != "c2" ||
+		obj(steps[5])["type"] != "function_result" || obj(steps[5])["call_id"] != "c1" ||
+		obj(steps[6])["type"] != "function_result" || obj(steps[6])["call_id"] != "c2" ||
+		obj(steps[7])["type"] != "user_input" ||
+		text(obj(array(obj(steps[7])["content"])[0])["text"]) != "<system-reminder>\nMid-tool policy.\n</system-reminder>" {
+		t.Fatalf("unexpected tool/reminder ordering: %v", steps[2:])
+	}
+
+	// Messages -> Interactions skips whitespace-only mid-conversation system messages.
+	msgEnc, _, _, err := messagesToInteractionsRequest([]byte(`{
+		"model": "gemini-4-neon",
+		"messages": [
+			{"role": "user", "content": "Hi"},
+			{"role": "system", "content": "   \n  "},
+			{"role": "assistant", "content": "Hello"}
+		]
+	}`), model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msgSteps := array(parsed(t, string(msgEnc))["input"]); len(msgSteps) != 2 {
+		t.Fatalf("expected whitespace-only system message skipped, got %d steps: %v", len(msgSteps), msgSteps)
 	}
 }
 

@@ -126,17 +126,15 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 	}
 
 	steps := []any{}
+	inAssistantTurn := false
 	turnSigned := false
 	pending := map[string]bool{}
-	currentTurnCalls := map[string]bool{}
 	seenCalls := map[string]bool{}
 	callNames := map[string]string{}
+	var deferredReminders []any
 
 	endAssistantTurn := func() {
-		for id := range currentTurnCalls {
-			pending[id] = true
-			delete(currentTurnCalls, id)
-		}
+		inAssistantTurn = false
 		turnSigned = false
 	}
 
@@ -145,7 +143,7 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 			return errors.New("tool call has an empty or duplicate call ID")
 		}
 		seenCalls[id] = true
-		currentTurnCalls[id] = true
+		pending[id] = true
 		callNames[id] = name
 		return nil
 	}
@@ -158,10 +156,11 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 			role := text(item["role"])
 			switch role {
 			case "assistant":
-				if len(pending) > 0 {
+				if !inAssistantTurn && len(pending) > 0 {
 					return fail(errors.New("assistant turn precedes pending tool results"))
 				}
-				txt, err := responsesAssistantText(item["content"])
+				inAssistantTurn = true
+				txt, err := responsesTextContent(item["content"])
 				if err != nil {
 					return fail(err)
 				}
@@ -176,12 +175,11 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 					steps = append(steps, object{"type": "model_output", "content": []any{textPart}})
 				}
 			case "system", "developer":
-				endAssistantTurn()
-				txt, err := responsesAssistantText(item["content"])
+				txt, err := responsesTextContent(item["content"])
 				if err != nil {
 					return fail(err)
 				}
-				if txt != "" {
+				if strings.TrimSpace(txt) != "" {
 					// Lift leading privileged instructions into system_instruction;
 					// keep mid-conversation entries in place inside input[] so prefix caching stays stable.
 					if len(steps) == 0 {
@@ -191,7 +189,13 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 							dst["system_instruction"] = txt
 						}
 					} else {
-						steps = append(steps, object{"type": "user_input", "content": []any{object{"type": "text", "text": txt}}})
+						part := object{"type": "text", "text": wrapSystemReminder(txt)}
+						if len(pending) > 0 {
+							deferredReminders = append(deferredReminders, part)
+						} else {
+							endAssistantTurn()
+							steps = append(steps, object{"type": "user_input", "content": []any{part}})
+						}
 					}
 				}
 			case "user":
@@ -211,9 +215,10 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 			}
 
 		case "reasoning":
-			if len(pending) > 0 {
+			if !inAssistantTurn && len(pending) > 0 {
 				return fail(errors.New("assistant reasoning precedes pending tool results"))
 			}
+			inAssistantTurn = true
 			sig, decodedSummary, matched, err := decodeInteractionsThought(interactionsResponsesThoughtPrefix, model.ID, text(item["encrypted_content"]))
 			if err != nil {
 				return fail(err)
@@ -232,9 +237,10 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 			}
 
 		case "function_call":
-			if len(pending) > 0 {
+			if !inAssistantTurn && len(pending) > 0 {
 				return fail(errors.New("tool call precedes pending tool results"))
 			}
+			inAssistantTurn = true
 			id, name := text(item["call_id"]), text(item["name"])
 			if id == "" || name == "" {
 				return fail(errors.New("function_call needs call_id and name"))
@@ -262,9 +268,10 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 			})
 
 		case "custom_tool_call":
-			if len(pending) > 0 {
+			if !inAssistantTurn && len(pending) > 0 {
 				return fail(errors.New("custom tool call precedes pending tool results"))
 			}
+			inAssistantTurn = true
 			id, name := text(item["call_id"]), text(item["name"])
 			if id == "" || name == "" {
 				return fail(errors.New("custom tool call needs call_id and name"))
@@ -307,6 +314,10 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 				step["name"] = name
 			}
 			steps = append(steps, step)
+			if len(pending) == 0 && len(deferredReminders) > 0 {
+				steps = append(steps, object{"type": "user_input", "content": deferredReminders})
+				deferredReminders = nil
+			}
 
 		case "web_search_call":
 			continue
@@ -315,7 +326,6 @@ func responsesToInteractionsRequest(body []byte, model provider.Model) ([]byte, 
 			return fail(fmt.Errorf("Responses input item %q is not supported by the Interactions bridge", kind))
 		}
 	}
-	endAssistantTurn()
 
 	if len(steps) == 0 || len(pending) > 0 {
 		return fail(errors.New("input needs a conversation with completed client tool results"))
@@ -448,7 +458,7 @@ func extractResponsesTextPart(p object) (string, bool) {
 	}
 }
 
-func responsesAssistantText(value any) (string, error) {
+func responsesTextContent(value any) (string, error) {
 	if s, ok := value.(string); ok {
 		return s, nil
 	}
